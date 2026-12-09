@@ -243,7 +243,14 @@ export default function App() {
     return routeWire(wiringFrom, { x: end.x, y: end.y }, doc.devices, wireStyle.route, usage);
   }, [wiringFrom, pointer, doc.devices, wireStyle.route, usage]);
 
-  const junctions = useMemo(() => junctionPoints(doc.wires, routes), [doc.wires, routes]);
+  // Junction dots are decoration, and on a big drawing working them out costs
+  // real time on every frame of a drag — when the wires under them are rough
+  // paths anyway. Leave them off until the device is put down.
+  const showJunctions = dragging == null || doc.wires.length <= 40;
+  const junctions = useMemo(
+    () => (showJunctions ? junctionPoints(doc.wires, routes) : []),
+    [doc.wires, routes, showJunctions],
+  );
 
   const endPoint = useCallback(
     (end) => {

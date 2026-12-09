@@ -6,7 +6,10 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import WORKER_CODE from "virtual:route-worker";
-import { createUsage, layoutKey, quickRoute, routeAll, wireOrder } from "./router.js";
+import { createUsage, layoutKey, quickRoute, routeAll, routeWork, wireOrder } from "./router.js";
+
+/** How many routed layouts to keep, so an undo or a device put back is instant. */
+const KEEP_LAYOUTS = 8;
 
 const sameEnd = (a, b) =>
   "deviceUid" in a
@@ -34,6 +37,15 @@ export function useWireRoutes(doc, paused) {
   const key = layoutKey(doc);
   const [routed, setRouted] = useState(() => ({ key: null, routes: new Map(), usage: createUsage(), source: { devices: [], wires: [] } }));
   const job = useRef({ worker: null, busy: false, id: 0, waiters: [] });
+  // Layouts already worked out, oldest first. Undo, redo and putting a device
+  // back where it was all return to a layout we have routed before.
+  const done = useRef(new Map());
+  const remember = (k, v) => {
+    const m = done.current;
+    m.delete(k);
+    m.set(k, v);
+    while (m.size > KEEP_LAYOUTS) m.delete(m.keys().next().value);
+  };
 
   // Layout effect: small diagrams finish before the screen paints (no flicker).
   useLayoutEffect(() => {
@@ -52,16 +64,36 @@ export function useWireRoutes(doc, paused) {
       }
       return;
     }
+    // Been here before? An undo, a redo, or a device put back where it was.
+    // The answer is the same as last time, so don't work it out again.
+    const already = done.current.get(key);
+    if (already) {
+      if (j.busy) {
+        j.id++;
+        j.busy = false;
+        j.worker?.terminate();
+        j.worker = null;
+      }
+      remember(key, already);
+      setRouted({ key, ...already });
+      return;
+    }
     const id = ++j.id;
     const source = doc;
+    // What we have on screen, as a starting point: wires whose turn comes
+    // before the first change keep the route they already have, so adding a
+    // wire costs one wire rather than the whole drawing.
+    const prior = routed.key ? { devices: routed.source.devices, wires: routed.source.wires, routes: routed.routes } : null;
     const finish = (routes, usage) => {
       if (id !== j.id) return; // a newer request replaced this one
       j.busy = false;
+      remember(key, { routes, usage, source });
       setRouted({ key, routes, usage, source });
     };
-    // Small diagrams route in a few ms; do those right here to avoid flicker.
+    // Small diagrams, and small changes to big ones, are worked out right here
+    // to avoid flicker; anything heavier goes to the worker.
     if (doc.wires.length <= 6) {
-      const r = routeAll(doc);
+      const r = routeAll(doc, prior);
       finish(r.routes, r.usage);
       return;
     }
@@ -71,17 +103,17 @@ export function useWireRoutes(doc, paused) {
     }
     j.worker ??= startWorker();
     if (!j.worker) {
-      const r = routeAll(doc);
+      const r = routeAll(doc, prior);
       finish(r.routes, r.usage);
       return;
     }
     j.busy = true;
     j.worker.onmessage = (e) => e.data.id === id && finish(e.data.routes, e.data.usage);
     j.worker.onerror = () => {
-      const r = routeAll(source);
+      const r = routeAll(source, prior);
       finish(r.routes, r.usage);
     };
-    j.worker.postMessage({ id, doc });
+    j.worker.postMessage({ id, doc, prior });
   }, [key, paused, routed.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Going away: stop the worker and let go of anyone still waiting.

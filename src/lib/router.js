@@ -78,7 +78,15 @@ export function wireNets(wires) {
 /** Map of wire uid -> bundle id: wires that may share a path (same net and color). */
 export function wireBundles(wires) {
   const nets = wireNets(wires);
-  return new Map(wires.map((w) => [w.uid, `${nets.get(w.uid)}|${w.color}`]));
+  // Name each connection after the first wire on it. The union-find's own root
+  // moves about as wires come and go; this name changes only when the
+  // connection really does, which is what lets routes be reused.
+  const name = new Map();
+  for (const w of wires) {
+    const root = nets.get(w.uid);
+    if (!name.has(root)) name.set(root, w.uid);
+  }
+  return new Map(wires.map((w) => [w.uid, `${name.get(nets.get(w.uid))}|${w.color}`]));
 }
 
 /**
@@ -583,12 +591,78 @@ export function quickRoute(from, to, devices, route, routes) {
   return { d: roundedPath(points, 16), points, labelPoint: midpointAlong(points), a: A.point, b: B.point, stubA, stubB };
 }
 
-/** Routes every wire in order. Returns { routes: Map(uid -> route), usage }. */
-export function routeAll(doc) {
+const sameWireEnd = (a, b) =>
+  "deviceUid" in a
+    ? "deviceUid" in b && a.deviceUid === b.deviceUid && a.terminalId === b.terminalId
+    : "wireUid" in a
+      ? "wireUid" in b && a.wireUid === b.wireUid && a.x === b.x && a.y === b.y
+      : !("deviceUid" in b) && !("wireUid" in b) && a.x === b.x && a.y === b.y;
+
+/** Same devices, in the same order, in the same places? */
+const sameDevices = (a, b) =>
+  a.length === b.length &&
+  a.every((d, i) => {
+    const o = b[i];
+    return d.uid === o.uid && d.type === o.type && d.x === o.x && d.y === o.y && d.rotation === o.rotation && d.scale === o.scale;
+  });
+
+/**
+ * How many wires at the start of the order would route exactly as they did
+ * last time. Each wire is routed against the ones placed before it, so every
+ * wire up to the first change gets the same answer; from there on, nothing is
+ * safe to keep.
+ */
+function reusable(doc, order, bundles, prior) {
+  if (!prior || !sameDevices(prior.devices, doc.devices)) return 0;
+  const before = wireOrder(prior.wires);
+  const beforeBundles = wireBundles(prior.wires);
+  let keep = 0;
+  while (keep < order.length && keep < before.length) {
+    const w = order[keep];
+    const o = before[keep];
+    if (
+      w.uid !== o.uid ||
+      w.route !== o.route ||
+      bundles.get(w.uid) !== beforeBundles.get(o.uid) ||
+      !sameWireEnd(w.from, o.from) ||
+      !sameWireEnd(w.to, o.to)
+    ) {
+      break;
+    }
+    keep++;
+  }
+  return keep;
+}
+
+/** How many wires would have to be worked out again, given a previous result. */
+export function routeWork(doc, prior) {
+  const order = wireOrder(doc.wires);
+  return order.length - reusable(doc, order, wireBundles(doc.wires), prior);
+}
+
+/**
+ * Routes every wire in order. Returns { routes: Map(uid -> route), usage }.
+ *
+ * Pass the previous result as `prior` — { devices, wires, routes } — and the
+ * wires whose turn comes before the first change keep the routes they had.
+ * Adding a wire, deleting the last one, or changing one near the end then
+ * costs only the wires from the change onwards instead of the whole drawing.
+ */
+export function routeAll(doc, prior) {
   const usage = createUsage();
   const routes = new Map();
   const bundles = wireBundles(doc.wires);
-  for (const w of wireOrder(doc.wires)) {
+  const order = wireOrder(doc.wires);
+  const keep = reusable(doc, order, bundles, prior);
+  for (let i = 0; i < keep; i++) {
+    const w = order[i];
+    const r = prior.routes.get(w.uid);
+    if (!r) continue; // it had no route last time either (a deleted device)
+    routes.set(w.uid, r);
+    addToUsage(usage, r.points, bundles.get(w.uid));
+  }
+  for (let i = keep; i < order.length; i++) {
+    const w = order[i];
     const net = bundles.get(w.uid);
     const r = routeWire(w.from, w.to, doc.devices, w.route, usage, net, routes);
     if (r) {

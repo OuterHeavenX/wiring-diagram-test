@@ -3,7 +3,7 @@
 import { routeAll } from "./router.js";
 
 self.onmessage = (e) => {
-  const { id, doc } = e.data;
-  const { routes, usage } = routeAll(doc);
+  const { id, doc, prior } = e.data;
+  const { routes, usage } = routeAll(doc, prior);
   self.postMessage({ id, routes, usage });
 };
