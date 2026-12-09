@@ -127,7 +127,9 @@ export function useWireRoutes(doc, paused) {
   }, [routed, doc, key]);
 
   const ready = routed.key === key;
-  /** Resolves true once the routes match the drawing, or false if `ms` passes first. */
+  /** Resolves true once the routes match the drawing. Gives up after `ms` only
+   *  if nothing is being worked out: a big panel can route for minutes, and
+   *  refusing it would be worse than the wait. */
   const whenReady = (ms = 20000) => {
     if (ready) return Promise.resolve(true);
     return new Promise((resolve) => {
@@ -136,12 +138,17 @@ export function useWireRoutes(doc, paused) {
         clearTimeout(timer);
         resolve(true);
       };
-      timer = setTimeout(() => {
+      const giveUpUnlessBusy = () => {
+        if (job.current.busy) {
+          timer = setTimeout(giveUpUnlessBusy, ms); // still routing: keep waiting
+          return;
+        }
         const list = job.current.waiters;
         const i = list.indexOf(waiter);
         if (i >= 0) list.splice(i, 1);
         resolve(false);
-      }, ms);
+      };
+      timer = setTimeout(giveUpUnlessBusy, ms);
       job.current.waiters.push(waiter);
     });
   };

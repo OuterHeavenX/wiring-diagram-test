@@ -28,9 +28,15 @@ const TIE_REACH_PX = 24;
 // How far a press must travel before it counts as a drag rather than a tap.
 // Fingers wobble more than a mouse, so touch gets more room.
 const DRAG_SLOP_PX = 6;
-const DRAG_SLOP_TOUCH_PX = 10;
-const movedEnough = (g, e) =>
-  Math.abs(e.clientX - g.startX) + Math.abs(e.clientY - g.startY) > (g.touch ? DRAG_SLOP_TOUCH_PX : DRAG_SLOP_PX);
+const DRAG_SLOP_TOUCH_PX = 12;
+/** True once a press has travelled far enough to count as a drag. Real
+ *  distance, not across-plus-down, or a diagonal roll would trip it early. */
+const movedEnough = (g, e) => {
+  const dx = e.clientX - g.startX;
+  const dy = e.clientY - g.startY;
+  const slop = g.touch ? DRAG_SLOP_TOUCH_PX : DRAG_SLOP_PX;
+  return dx * dx + dy * dy > slop * slop;
+};
 
 // Spots around the screen center where new devices land, so they don't stack.
 const DROP_SPOTS = [
@@ -90,6 +96,10 @@ export default function App() {
     setCurrentId(d.id);
     setName(d.name);
     dispatch({ type: "load", doc: d.doc });
+    // Any press in progress belongs to the diagram we are leaving: drop it, or
+    // releasing the finger would record that move against the one we open.
+    gesture.current = null;
+    setDragging(null);
     setSelection(null);
     setWiringFrom(null);
     setPointer(null);
@@ -579,33 +589,39 @@ export default function App() {
       return;
     }
     const world = toWorld(e.clientX, e.clientY);
-    if (wiringFrom) setPointer(world);
     const g = gesture.current;
+    // The dashed preview follows the pointer only while the press could still
+    // be the tap that lands the wire. Once it becomes a pan or a drag, let go,
+    // or a line is left dangling from the terminal to wherever the finger was.
+    if (wiringFrom && (!g || g.kind === "press")) setPointer(world);
     if (!g || g.pointerId !== e.pointerId) return;
     if (g.kind === "press") {
       if (!movedEnough(g, e)) return; // still a tap as far as we know
-      if (g.on === "background") {
-        // Start panning from here, so the view doesn't jump by the slop.
+      // Landing a wire: a press that began on a terminal stays a tap however
+      // far the finger rolls, so the wire lands instead of hauling the device.
+      if (wiringFrom && g.on === "terminal") return;
+      setPointer(null);
+      if (g.on === "background" || g.on === "wire") {
+        // Pan from the press point (stored at pointerdown), not from here.
+        if (g.on === "wire" && !wiringFrom) setSelection({ kind: "wire", uid: g.wireUid });
         g.kind = "pan";
-        g.startX = e.clientX;
-        g.startY = e.clientY;
-        g.viewX = view.x;
-        g.viewY = view.y;
       } else if (g.deviceUid) {
         const d = doc.devices.find((x) => x.uid === g.deviceUid);
         if (!d) {
           gesture.current = null;
           return;
         }
-        // Grab it where it is now, so it doesn't jump by the slop either.
+        // Grab it where the press landed, so it tracks the finger from there
+        // rather than losing however far this first move travelled.
+        const start = toWorld(g.startX, g.startY);
         g.kind = "device";
         g.uid = d.uid;
-        g.dx = world.x - d.x;
-        g.dy = world.y - d.y;
+        g.dx = start.x - d.x;
+        g.dy = start.y - d.y;
         g.before = doc;
         setSelection({ kind: "device", uid: d.uid });
       } else {
-        gesture.current = null; // a wire has nothing to drag
+        gesture.current = null;
         return;
       }
     }
@@ -614,6 +630,8 @@ export default function App() {
     } else if (g.kind === "device") {
       const x = snapTo(world.x - g.dx);
       const y = snapTo(world.y - g.dy);
+      const at = doc.devices.find((v) => v.uid === g.uid);
+      if (!at || (at.x === x && at.y === y)) return; // same cell: nothing to record
       if (!g.moved) {
         g.moved = true;
         setDragging(g.uid);
@@ -640,7 +658,15 @@ export default function App() {
     if (g.kind === "device") endDrag(g);
   };
 
-  const onLostPointerCapture = (e) => pointers.current.delete(e.pointerId);
+  // The browser can take a gesture away mid-drag (a right-click during a drag
+  // on a desktop). Finish it, or routing stays paused and exports never run.
+  const onLostPointerCapture = (e) => {
+    pointers.current.delete(e.pointerId);
+    const g = gesture.current;
+    if (!g || g.pointerId !== e.pointerId) return;
+    gesture.current = null;
+    if (g.kind === "device") endDrag(g);
+  };
 
   const onBackgroundDown = (e) => {
     if (pointers.current.size >= 2) return; // second finger of a pinch
@@ -728,12 +754,25 @@ export default function App() {
     setMenu("none");
   };
 
+  // Exports need routes that match the drawing. If they aren't ready, say so —
+  // and clear that message once an export does go through, so it isn't left on
+  // screen contradicting a file that downloaded.
+  const waitForRoutes = async () => {
+    if (await whenReady()) {
+      setNotice((n) => (n?.fromExport ? null : n));
+      return true;
+    }
+    setNotice({
+      kind: "error",
+      text: "Still working out the wire routes. Let go of any device you're holding, give it a moment, and export again.",
+      fromExport: true,
+    });
+    return false;
+  };
+
   const exportSvg = async () => {
     setMenu("none");
-    if (!(await whenReady())) {
-      showError(new Error("Still working out the wire routes. Give it a moment and export again."));
-      return;
-    }
+    if (!(await waitForRoutes())) return;
     if (!svgRef.current) return;
     const { bounds, name } = latest.current;
     const markup = svgMarkup(svgRef.current, bounds, name);
@@ -742,10 +781,7 @@ export default function App() {
 
   const exportPng = async () => {
     setMenu("none");
-    if (!(await whenReady())) {
-      showError(new Error("Still working out the wire routes. Give it a moment and export again."));
-      return;
-    }
+    if (!(await waitForRoutes())) return;
     if (!svgRef.current) return;
     const { bounds, name } = latest.current;
     try {
