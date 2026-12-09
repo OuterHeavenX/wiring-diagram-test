@@ -83,7 +83,43 @@ for (const w of sample.wires.filter((x) => x.route === "elbow")) {
     for (const b of boxes) if (!ends.has(b.uid) && lib.segmentHitsBox(pts[i - 1], pts[i], b)) crosses = true;
   check(!crosses, `wire ${w.uid} avoids other devices`);
 }
-check(lib.layoutKey(sample) === lib.layoutKey({ ...sample, wires: sample.wires.map((w) => ({ ...w, color: "#f00", label: "x" })) }), "color/label changes don't trigger rerouting");
+check(lib.layoutKey(sample) === lib.layoutKey({ ...sample, wires: sample.wires.map((w) => ({ ...w, label: "x" })) }), "label changes don't trigger rerouting");
+
+// Wires on one connection share a path only if they're the same color.
+{
+  const devs = [
+    { uid: "x", type: "transformer", x: 0, y: 0, label: "", rotation: 0, scale: 1 },
+    { uid: "t", type: "relay", x: 600, y: 300, label: "", rotation: 0, scale: 1 },
+    { uid: "z", type: "relay", x: 600, y: -300, label: "", rotation: 0, scale: 1 },
+  ];
+  const mk = (uid, from, to, color) => ({ uid, from, to, color, style: "solid", route: "elbow", label: "" });
+  // R and C both reach the same relay terminal, so they are one net (as in a real diagram with a short).
+  const doc = {
+    devices: devs,
+    wires: [
+      mk("r", { deviceUid: "x", terminalId: "r" }, { deviceUid: "z", terminalId: "24v" }, "#d92b2b"),
+      mk("c", { deviceUid: "x", terminalId: "c" }, { deviceUid: "z", terminalId: "coil-c" }, "#22262b"),
+      mk("a", { deviceUid: "z", terminalId: "24v" }, { deviceUid: "t", terminalId: "24v" }, "#d92b2b"),
+      mk("b", { deviceUid: "z", terminalId: "coil-c" }, { deviceUid: "t", terminalId: "24v" }, "#22262b"),
+    ],
+  };
+  const { routes } = lib.routeAll(doc);
+  const segs = (uid) => {
+    const p = routes.get(uid).points;
+    return p.slice(1).map((q, i) => [p[i], q]);
+  };
+  const overlap = ([a, b], [c, d]) => {
+    if (Math.abs(a.y - b.y) < 0.01 && Math.abs(c.y - d.y) < 0.01 && Math.abs(a.y - c.y) < 0.5)
+      return Math.min(Math.max(a.x, b.x), Math.max(c.x, d.x)) - Math.max(Math.min(a.x, b.x), Math.min(c.x, d.x));
+    if (Math.abs(a.x - b.x) < 0.01 && Math.abs(c.x - d.x) < 0.01 && Math.abs(a.x - c.x) < 0.5)
+      return Math.min(Math.max(a.y, b.y), Math.max(c.y, d.y)) - Math.max(Math.min(a.y, b.y), Math.min(c.y, d.y));
+    return 0;
+  };
+  let shared = 0;
+  // Skip the last leg into the shared relay terminal, which both must use.
+  for (const s1 of segs("r").slice(0, -1)) for (const s2 of segs("c").slice(0, -1)) shared += Math.max(0, overlap(s1, s2));
+  check(shared < 1, `red and black on one connection don't run on top of each other (${shared.toFixed(0)} shared)`);
+}
 
 // Quick routes (used while dragging) leave a terminal the way it faces, so
 // they don't run hidden behind the device.

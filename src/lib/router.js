@@ -9,9 +9,10 @@
 // last resort draw a simple elbow.
 //
 // Wires that are electrically one connection (they share a terminal, or one
-// is tied onto another) form a "net". Wires of the same net may run on top of
-// each other and split where they need to, like a real bundle, instead of
-// being pushed apart.
+// is tied onto another) form a "net". Wires of the same net and the same
+// color may run on top of each other and split where they need to, like a
+// real bundle, instead of being pushed apart. Different colors never share a
+// path, even on one net, because the top wire would hide the other.
 
 import { DEVICE_BY_TYPE } from "../devices/library.jsx";
 import {
@@ -72,6 +73,12 @@ export function wireNets(wires) {
     }
   }
   return new Map(wires.map((w) => [w.uid, find(`w:${w.uid}`)]));
+}
+
+/** Map of wire uid -> bundle id: wires that may share a path (same net and color). */
+export function wireBundles(wires) {
+  const nets = wireNets(wires);
+  return new Map(wires.map((w) => [w.uid, `${nets.get(w.uid)}|${w.color}`]));
 }
 
 /**
@@ -415,9 +422,9 @@ export function quickRoute(from, to, devices, route, routes) {
 export function routeAll(doc) {
   const usage = createUsage();
   const routes = new Map();
-  const nets = wireNets(doc.wires);
+  const bundles = wireBundles(doc.wires);
   for (const w of wireOrder(doc.wires)) {
-    const net = nets.get(w.uid);
+    const net = bundles.get(w.uid);
     const r = routeWire(w.from, w.to, doc.devices, w.route, usage, net, routes);
     if (r) {
       routes.set(w.uid, r);
@@ -429,7 +436,8 @@ export function routeAll(doc) {
 
 /**
  * A string that changes only when something that affects routing changes
- * (not colors or labels), so routes are recomputed only when needed.
+ * (not labels), so routes are recomputed only when needed. Color counts:
+ * only same-colored wires may share a path.
  */
 export function layoutKey(doc) {
   let k = "";
@@ -440,7 +448,7 @@ export function layoutKey(doc) {
   k += "|";
   for (const w of doc.wires) {
     const e = (end) => ("deviceUid" in end ? `${end.deviceUid}:${end.terminalId}` : "wireUid" in end ? `${end.wireUid}@${end.x}:${end.y}` : `${end.x}:${end.y}`);
-    k += `${w.uid},${e(w.from)},${e(w.to)},${w.route};`;
+    k += `${w.uid},${e(w.from)},${e(w.to)},${w.route},${w.color};`;
   }
   return k;
 }
@@ -452,7 +460,7 @@ export function layoutKey(doc) {
  * Returns [{ x, y, color }].
  */
 export function junctionPoints(wires, routes) {
-  const nets = wireNets(wires);
+  const nets = wireBundles(wires);
   const byNet = new Map();
   const terminals = new Set();
   const key = (p) => `${Math.round(p.x * 2)}:${Math.round(p.y * 2)}`;
