@@ -1,0 +1,15 @@
+{
+  "name": "Wiring Diagram App",
+  "short_name": "Wiring",
+  "description": "Draw HVAC wiring diagrams with pre-drawn devices, including Pelican controls.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0e2438",
+  "theme_color": "#0e2438",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

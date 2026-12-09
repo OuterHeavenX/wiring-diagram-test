@@ -1,0 +1,38 @@
+# Rebuilds index.html whenever the source changes, so the live page always
+# matches src/. Edit files in src/ and push; this does the rest.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "scripts/**", "package.json"]
+  pull_request:
+    paths: ["src/**", "scripts/**", "package.json"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm test
+      - run: npm run build
+      - name: Commit the rebuilt page
+        if: github.event_name != 'pull_request'
+        run: |
+          if git diff --quiet -- index.html sw.js; then
+            echo "index.html already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html sw.js
+          git commit -m "Rebuild index.html"
+          git push

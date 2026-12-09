@@ -1,0 +1,107 @@
+// Keeps wire routes up to date without blocking the screen.
+//
+// Full routing runs in a background worker. Until its answer arrives, wires
+// whose devices haven't moved keep their previous route and the rest get a
+// quick simple path, so the canvas always shows something sensible.
+
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import WORKER_CODE from "virtual:route-worker";
+import { createUsage, layoutKey, quickRoute, routeAll } from "./router.js";
+
+const sameEnd = (a, b) =>
+  "deviceUid" in a ? "deviceUid" in b && a.deviceUid === b.deviceUid && a.terminalId === b.terminalId : !("deviceUid" in b) && a.x === b.x && a.y === b.y;
+
+const sameSpot = (a, b) => a && b && a.type === b.type && a.x === b.x && a.y === b.y && a.rotation === b.rotation && a.scale === b.scale;
+
+/** Starts a worker from the bundled code; null if the browser won't allow it. */
+function startWorker() {
+  try {
+    const url = URL.createObjectURL(new Blob([WORKER_CODE], { type: "text/javascript" }));
+    return new Worker(url);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * @param doc    the diagram
+ * @param paused true while a device is being dragged (don't start routing yet)
+ * @returns { routes, usage, ready, whenReady }
+ */
+export function useWireRoutes(doc, paused) {
+  const key = layoutKey(doc);
+  const [routed, setRouted] = useState(() => ({ key: null, routes: new Map(), usage: createUsage(), source: { devices: [], wires: [] } }));
+  const job = useRef({ worker: null, busy: false, id: 0, waiters: [] });
+  const latestKey = useRef(key);
+  latestKey.current = key;
+
+  // Layout effect: small diagrams finish before the screen paints (no flicker).
+  useLayoutEffect(() => {
+    if (paused || routed.key === key) return;
+    const j = job.current;
+    const id = ++j.id;
+    const source = doc;
+    const finish = (routes, usage) => {
+      if (id !== j.id) return; // a newer request replaced this one
+      j.busy = false;
+      setRouted({ key, routes, usage, source });
+    };
+    // Small diagrams route in a few ms; do those right here to avoid flicker.
+    if (doc.wires.length <= 6) {
+      const r = routeAll(doc);
+      finish(r.routes, r.usage);
+      return;
+    }
+    if (j.busy && j.worker) {
+      j.worker.terminate(); // drop stale work instead of queueing it
+      j.worker = null;
+    }
+    j.worker ??= startWorker();
+    if (!j.worker) {
+      const r = routeAll(doc);
+      finish(r.routes, r.usage);
+      return;
+    }
+    j.busy = true;
+    j.worker.onmessage = (e) => e.data.id === id && finish(e.data.routes, e.data.usage);
+    j.worker.onerror = () => {
+      const r = routeAll(source);
+      finish(r.routes, r.usage);
+    };
+    j.worker.postMessage({ id, doc });
+  }, [key, paused]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => () => job.current.worker?.terminate(), []);
+
+  // Resolve anyone waiting for up-to-date routes (exports).
+  useEffect(() => {
+    if (routed.key !== latestKey.current) return;
+    const w = job.current.waiters.splice(0);
+    requestAnimationFrame(() => w.forEach((fn) => fn()));
+  }, [routed]);
+
+  const routes = useMemo(() => {
+    if (routed.key === key) return routed.routes;
+    const before = new Map(routed.source.devices.map((d) => [d.uid, d]));
+    const now = new Map(doc.devices.map((d) => [d.uid, d]));
+    const oldWires = new Map(routed.source.wires.map((w) => [w.uid, w]));
+    const still = (end) => !("deviceUid" in end) || sameSpot(before.get(end.deviceUid), now.get(end.deviceUid));
+    const map = new Map();
+    for (const w of doc.wires) {
+      const prev = routed.routes.get(w.uid);
+      const old = oldWires.get(w.uid);
+      if (prev && old && old.route === w.route && sameEnd(old.from, w.from) && sameEnd(old.to, w.to) && still(w.from) && still(w.to)) {
+        map.set(w.uid, prev);
+      } else {
+        const q = quickRoute(w.from, w.to, doc.devices, w.route);
+        if (q) map.set(w.uid, q);
+      }
+    }
+    return map;
+  }, [routed, doc, key]);
+
+  const ready = routed.key === key;
+  const whenReady = () =>
+    ready ? Promise.resolve() : new Promise((resolve) => job.current.waiters.push(resolve));
+  return { routes, usage: routed.usage, ready, whenReady };
+}
