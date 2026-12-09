@@ -70,12 +70,24 @@ export function terminalDir(device, def, terminalId) {
   return v;
 }
 
+/** Corners of a drawn wire are rounded by up to this much (see router pathFor). */
+const CORNER = 30;
+
 /** Point on a polyline nearest to p. */
 export function nearestOnPolyline(points, p) {
   return nearestSegment(points, p).point;
 }
 
-/** Nearest point on a polyline, and whether that part runs horizontally. */
+/** Distance from p to a polyline. */
+export function distanceToPolyline(points, p) {
+  return nearestSegment(points, p).distance;
+}
+
+/**
+ * Nearest point on a polyline, and whether that part runs horizontally.
+ * The point is kept off the polyline's bends: wires are drawn with rounded
+ * corners, so a point right at a bend would sit beside the drawn wire.
+ */
 function nearestSegment(points, p) {
   let best = points[0] ?? p;
   let bestD = Infinity;
@@ -91,11 +103,17 @@ function nearestSegment(points, p) {
     const d = (q.x - p.x) ** 2 + (q.y - p.y) ** 2;
     if (d < bestD) {
       bestD = d;
-      best = q;
+      const len = Math.sqrt(len2);
+      if (len > 0) {
+        const lo = i > 1 ? Math.min(CORNER, len / 2) : 0;
+        const hi = i < points.length - 1 ? len - Math.min(CORNER, len / 2) : len;
+        const along = Math.max(lo, Math.min(hi, t * len));
+        best = { x: a.x + (dx * along) / len, y: a.y + (dy * along) / len };
+      } else best = q;
       horizontal = Math.abs(dx) >= Math.abs(dy);
     }
   }
-  return { point: best, horizontal };
+  return { point: best, horizontal, distance: Math.sqrt(bestD) };
 }
 
 /**

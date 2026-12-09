@@ -6,6 +6,20 @@ import { INK, MONO } from "../devices/shapes.jsx";
 
 const HALO = "#fbfcfe";
 
+const isLoose = (end) => !("deviceUid" in end) && !("wireUid" in end);
+
+/**
+ * Dot where a wire ends. A loose end (not on a terminal or another wire) is
+ * hollow, so it never looks connected when it isn't.
+ */
+function EndDot({ at, end, color }) {
+  return isLoose(end) ? (
+    <circle cx={at.x} cy={at.y} r={5} fill={HALO} stroke={color} strokeWidth={2.2} />
+  ) : (
+    <circle cx={at.x} cy={at.y} r={3.6} fill={color} />
+  );
+}
+
 /** A routed wire. The thick transparent copy on top makes it easy to tap. */
 export const WireView = memo(function WireView({ wire, route, selected, onPointerDown }) {
   const { a, b, d, labelPoint } = route;
@@ -21,8 +35,8 @@ export const WireView = memo(function WireView({ wire, route, selected, onPointe
         strokeLinejoin={wire.route === "straight" ? "miter" : "round"}
         strokeDasharray={wire.style === "dashed" ? "7 5" : undefined}
       />
-      <circle cx={a.x} cy={a.y} r={3.6} fill={wire.color} />
-      <circle cx={b.x} cy={b.y} r={3.6} fill={wire.color} />
+      <EndDot at={a} end={wire.from} color={wire.color} />
+      <EndDot at={b} end={wire.to} color={wire.color} />
       {wire.label && (
         <text
           x={labelPoint.x}
@@ -51,8 +65,8 @@ export const WireStubs = memo(function WireStubs({ wire, route }) {
     <g pointerEvents="none">
       <path d={`M ${route.a.x} ${route.a.y} L ${route.stubA.x} ${route.stubA.y}`} fill="none" stroke={wire.color} strokeWidth={2.6} strokeLinecap="round" strokeDasharray={dash} />
       <path d={`M ${route.b.x} ${route.b.y} L ${route.stubB.x} ${route.stubB.y}`} fill="none" stroke={wire.color} strokeWidth={2.6} strokeLinecap="round" strokeDasharray={dash} />
-      <circle cx={route.a.x} cy={route.a.y} r={3.6} fill={wire.color} />
-      <circle cx={route.b.x} cy={route.b.y} r={3.6} fill={wire.color} />
+      <EndDot at={route.a} end={wire.from} color={wire.color} />
+      <EndDot at={route.b} end={wire.to} color={wire.color} />
     </g>
   );
 });
