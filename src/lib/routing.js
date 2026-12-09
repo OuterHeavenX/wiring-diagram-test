@@ -6,7 +6,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import WORKER_CODE from "virtual:route-worker";
-import { createUsage, layoutKey, quickRoute, routeAll, routeWork, wireOrder } from "./router.js";
+import { createUsage, layoutKey, quickRoute, routeAll, wireOrder } from "./router.js";
 
 /** How many routed layouts to keep, so an undo or a device put back is instant. */
 const KEEP_LAYOUTS = 8;
@@ -90,8 +90,8 @@ export function useWireRoutes(doc, paused) {
       remember(key, { routes, usage, source });
       setRouted({ key, routes, usage, source });
     };
-    // Small diagrams, and small changes to big ones, are worked out right here
-    // to avoid flicker; anything heavier goes to the worker.
+    // Small diagrams are worked out right here, before the screen paints, so
+    // they never flicker; anything heavier goes to the worker.
     if (doc.wires.length <= 6) {
       const r = routeAll(doc, prior);
       finish(r.routes, r.usage);

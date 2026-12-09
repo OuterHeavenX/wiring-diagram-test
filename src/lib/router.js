@@ -142,13 +142,25 @@ function bucketIndex(n, extentAt) {
     if (e[3] > maxY) maxY = e[3];
   }
   // Buckets are a lane or so across, but grow if the drawing is spread out, so
-  // the grid stays a sensible size however far apart the devices are.
-  const size = n > 0 ? Math.max(BUCKET, (maxX - minX) / BUCKETS_MAX, (maxY - minY) / BUCKETS_MAX) : BUCKET;
-  const cols = n > 0 ? Math.max(1, Math.floor((maxX - minX) / size) + 1) : 1;
-  const rows = n > 0 ? Math.max(1, Math.floor((maxY - minY) / size) + 1) : 1;
+  // the grid stays a sensible size however far apart the devices are. A corrupt
+  // saved file can be so spread out that its width is no longer a number; that
+  // collapses to a single bucket, which is just the whole-list scan this
+  // replaced, so such a drawing still routes instead of failing.
+  const spanX = Number.isFinite(maxX - minX) ? maxX - minX : 0;
+  const spanY = Number.isFinite(maxY - minY) ? maxY - minY : 0;
+  const size = n > 0 ? Math.max(BUCKET, spanX / BUCKETS_MAX, spanY / BUCKETS_MAX) : BUCKET;
+  const cols = n > 0 ? Math.max(1, Math.floor(spanX / size) + 1) : 1;
+  const rows = n > 0 ? Math.max(1, Math.floor(spanY / size) + 1) : 1;
   const cells = new Array(cols * rows);
-  const cx = (x) => Math.min(cols - 1, Math.max(0, Math.floor((x - minX) / size)));
-  const cy = (y) => Math.min(rows - 1, Math.max(0, Math.floor((y - minY) / size)));
+  // Spelt out rather than clamped with Math.min/Math.max so that a coordinate
+  // which isn't a number lands in a real bucket instead of none: every
+  // comparison here is false for NaN, which leaves it in the first one.
+  const cell = (v, lo, last) => {
+    const c = Math.floor((v - lo) / size);
+    return c >= last ? last : c >= 0 ? c : 0;
+  };
+  const cx = (x) => cell(x, minX, cols - 1);
+  const cy = (y) => cell(y, minY, rows - 1);
   for (let i = 0; i < n; i++) {
     const x0 = cx(ext[i * 4]);
     const y0 = cy(ext[i * 4 + 1]);
@@ -213,7 +225,13 @@ function indexSegs(segs) {
 
 /** Index of device boxes, for the blocked / hugging tests. */
 function indexBoxes(boxes) {
-  return bucketIndex(boxes.length, (i) => [boxes[i].left, boxes[i].top, boxes[i].right, boxes[i].bottom]);
+  // Normalised like the segments above. A device with a negative scale has a
+  // box whose left edge is to the right of its right edge, and an inside-out
+  // box spans no buckets at all, which would hide it from the search.
+  return bucketIndex(boxes.length, (i) => {
+    const b = boxes[i];
+    return [Math.min(b.left, b.right), Math.min(b.top, b.bottom), Math.max(b.left, b.right), Math.max(b.top, b.bottom)];
+  });
 }
 
 /** Penalty for a new segment a-b given the wires already placed. */
@@ -598,13 +616,29 @@ const sameWireEnd = (a, b) =>
       ? "wireUid" in b && a.wireUid === b.wireUid && a.x === b.x && a.y === b.y
       : !("deviceUid" in b) && !("wireUid" in b) && a.x === b.x && a.y === b.y;
 
+/**
+ * Does the router care where this device is? Labels and arrows are drawn on the
+ * canvas but wires route straight over them (`obstacle: false`) and nothing can
+ * be wired to one (no terminals), so moving a label can't change a route - and
+ * so it mustn't throw away the routes we already have.
+ */
+const affectsRouting = (d) => {
+  const def = DEVICE_BY_TYPE.get(d.type);
+  return !!def && (def.obstacle !== false || def.terminals.length > 0);
+};
+
 /** Same devices, in the same order, in the same places? */
-const sameDevices = (a, b) =>
-  a.length === b.length &&
-  a.every((d, i) => {
-    const o = b[i];
-    return d.uid === o.uid && d.type === o.type && d.x === o.x && d.y === o.y && d.rotation === o.rotation && d.scale === o.scale;
-  });
+const sameDevices = (a, b) => {
+  const x = a.filter(affectsRouting);
+  const y = b.filter(affectsRouting);
+  return (
+    x.length === y.length &&
+    x.every((d, i) => {
+      const o = y[i];
+      return d.uid === o.uid && d.type === o.type && d.x === o.x && d.y === o.y && d.rotation === o.rotation && d.scale === o.scale;
+    })
+  );
+};
 
 /**
  * How many wires at the start of the order would route exactly as they did
@@ -681,7 +715,7 @@ export function routeAll(doc, prior) {
 export function layoutKey(doc) {
   let k = "";
   for (const d of doc.devices) {
-    if (!DEVICE_BY_TYPE.has(d.type)) continue;
+    if (!affectsRouting(d)) continue;
     k += `${d.uid},${d.type},${d.x},${d.y},${d.rotation},${d.scale};`;
   }
   k += "|";

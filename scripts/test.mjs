@@ -200,6 +200,159 @@ check(lib.fileName("Unit 3/4: RTU #2", "svg") === "Unit 34 RTU 2.svg", "file nam
 check(lib.pngScale(1000, 1000) === 2 && lib.pngScale(6000, 6000) * 6000 * lib.pngScale(6000, 6000) * 6000 <= 16_000_001, "PNG size stays within phone limits");
 check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").length === 1, "bare diagram JSON imports");
 
+// Routing an edit must give the same answer as routing from scratch. The fast
+// path keeps the routes of every wire whose turn comes before the first
+// change, so a mistake about what counts as a change would move a wire on a
+// drawing that is already finished.
+{
+  const dev = (uid, type, x, y, extra = {}) => ({ uid, type, x, y, label: "", rotation: 0, scale: 1, ...extra });
+  const wire = (uid, a, at, b, bt, extra = {}) => ({
+    uid, from: { deviceUid: a, terminalId: at }, to: { deviceUid: b, terminalId: bt },
+    color: "#d92b2b", style: "solid", route: "elbow", label: "", ...extra,
+  });
+  const base = lib.normalizeDoc({
+    devices: [
+      dev("x", "transformer", 200, 900, { scale: 1.4 }),
+      dev("z", "zone-controller", 900, 300),
+      dev("r", "relay", 1100, 980, { rotation: 90 }),
+      dev("t", "pelican-ta1", 1500, 600, { scale: 1.2 }),
+      dev("g", "ground", 240, 1400),
+      dev("n", "text-label", 700, 120),
+    ],
+    wires: [
+      wire("w1", "x", "r", "z", "r"),
+      wire("w2", "x", "c", "z", "c", { color: "#22262b" }),
+      wire("w3", "z", "r", "t", "r"),
+      wire("w4", "z", "c", "t", "c", { color: "#22262b" }),
+      wire("w5", "x", "c", "g", "g", { color: "#22262b" }),
+      wire("w6", "z", "g", "r", "24v", { color: "#1e9e4a", route: "curve" }),
+      wire("w7", "x", "r", "r", "coil-c", { route: "straight" }),
+      { uid: "w8", from: { deviceUid: "t", terminalId: "d" }, to: { wireUid: "w1", x: 820, y: 620 }, color: "#d92b2b", style: "solid", route: "elbow", label: "" },
+    ],
+  });
+  const snap = (doc, prior) => {
+    const { routes } = lib.routeAll(doc, prior);
+    return doc.wires
+      .map((w) => `${w.uid}:${routes.get(w.uid)?.points.map((p) => `${p.x},${p.y}`).join(" ") ?? "none"}`)
+      .join("\n");
+  };
+  const edit = (fn) => {
+    const next = lib.normalizeDoc(JSON.parse(JSON.stringify(base)));
+    fn(next);
+    return lib.normalizeDoc(next);
+  };
+  const first = lib.routeAll(base);
+  const prior = { devices: base.devices, wires: base.wires, routes: first.routes };
+  const edits = {
+    "add a wire": (d) => d.wires.push(wire("w9", "g", "g", "r", "coil-c", { color: "#1e9e4a" })),
+    "delete the last wire": (d) => d.wires.pop(),
+    "delete a middle wire": (d) => d.wires.splice(3, 1),
+    "delete the tie's host": (d) => (d.wires = d.wires.filter((w) => w.uid !== "w1")),
+    "recolour the first wire": (d) => (d.wires[0].color = "#1e9e4a"),
+    "recolour the last wire": (d) => (d.wires.at(-1).color = "#1e9e4a"),
+    "join two nets": (d) => d.wires.push(wire("w9", "g", "g", "t", "c", { color: "#22262b" })),
+    "change a route style": (d) => (d.wires[2].route = "curve"),
+    "relabel a wire": (d) => (d.wires[1].label = "C"),
+    "dash a wire": (d) => (d.wires[1].style = "dashed"),
+    "move a device": (d) => (d.devices[1].x += 80),
+    "turn a device": (d) => (d.devices[2].rotation = 180),
+    "resize a device": (d) => (d.devices[3].scale = 0.8),
+    "add a device": (d) => d.devices.push(dev("q", "relay", 1700, 1200)),
+    "delete a wired device": (d) => (d.devices = d.devices.filter((x) => x.uid !== "t")),
+    "reorder the wires": (d) => d.wires.reverse(),
+    "move the label": (d) => (d.devices[5].x += 400),
+    "delete the label": (d) => (d.devices = d.devices.filter((x) => x.uid !== "n")),
+  };
+  const moved = [];
+  for (const [name, fn] of Object.entries(edits)) {
+    const next = edit(fn);
+    if (snap(next, prior) !== snap(next, null)) moved.push(name);
+  }
+  check(moved.length === 0, `an edit routes the same as a fresh start (${Object.keys(edits).length} edits)${moved.length ? `: ${moved.join(", ")}` : ""}`);
+
+  // Chained, so each result becomes the next edit's starting point.
+  let chain = base;
+  let chained = { devices: base.devices, wires: base.wires, routes: first.routes };
+  const drifted = [];
+  for (const [name, fn] of Object.entries(edits)) {
+    const next = lib.normalizeDoc(JSON.parse(JSON.stringify(chain)));
+    try { fn(next); } catch { continue; }
+    const doc = lib.normalizeDoc(next);
+    const step = lib.routeAll(doc, chained);
+    const full = lib.routeAll(doc);
+    const same = doc.wires.every((w) => {
+      const a = step.routes.get(w.uid);
+      const b = full.routes.get(w.uid);
+      return (a ? a.d : null) === (b ? b.d : null);
+    });
+    if (!same) drifted.push(name);
+    chain = doc;
+    chained = { devices: doc.devices, wires: doc.wires, routes: step.routes };
+  }
+  check(drifted.length === 0, `edits chained one after another stay exact${drifted.length ? `: ${drifted.join(", ")}` : ""}`);
+
+  // Labels and arrows are decoration: moving one must cost nothing at all.
+  const labelMoved = edit((d) => (d.devices[5].x += 400));
+  check(lib.routeWork(labelMoved, prior) === 0, "moving a label re-routes no wires");
+  check(lib.layoutKey(labelMoved) === lib.layoutKey(base), "moving a label keeps the same drawing");
+  check(lib.routeWork(edit((d) => (d.devices[1].x += 80)), prior) === base.wires.length, "moving a wired device re-routes the drawing");
+  // A wire onto two spare terminals joins nothing, so only it needs routing.
+  check(lib.routeWork(edit((d) => d.wires.push(wire("w9", "x", "h1", "z", "y"))), prior) === 1, "drawing one more wire re-routes one wire");
+  // One that joins two connections does change the drawing, and must say so.
+  check(lib.routeWork(edit((d) => d.wires.push(wire("w9", "g", "g", "r", "coil-c"))), prior) > 1, "a wire joining two connections re-routes more");
+}
+
+// A saved file can hold numbers no drawing should have - a width too big to
+// measure, or a scale that turns a device inside out. Routing must still give
+// an answer rather than fail. (An inside-out device has never been treated as
+// an obstacle; wires run straight through it, here as before.)
+{
+  const far = {
+    devices: [
+      { uid: "a", type: "transformer", x: -1e308, y: 0, label: "", rotation: 0, scale: 1 },
+      { uid: "b", type: "relay", x: 1e308, y: 0, label: "", rotation: 0, scale: 1 },
+    ],
+    wires: [{ uid: "1", from: { deviceUid: "a", terminalId: "r" }, to: { deviceUid: "b", terminalId: "24v" }, color: "#d92b2b", style: "solid", route: "elbow", label: "" }],
+  };
+  let ok = true;
+  try { lib.routeAll(lib.normalizeDoc(far)); } catch { ok = false; }
+  check(ok, "a drawing too wide to measure still routes");
+
+  const flipped = lib.normalizeDoc({
+    devices: [
+      { uid: "a", type: "transformer", x: 200, y: 400, label: "", rotation: 0, scale: 1 },
+      { uid: "m", type: "zone-controller", x: 700, y: 400, label: "", rotation: 0, scale: -1.5 },
+      { uid: "b", type: "relay", x: 1200, y: 400, label: "", rotation: 0, scale: 1 },
+    ],
+    wires: [{ uid: "1", from: { deviceUid: "a", terminalId: "r" }, to: { deviceUid: "b", terminalId: "24v" }, color: "#d92b2b", style: "solid", route: "elbow", label: "" }],
+  });
+  const pts = lib.routeAll(flipped).routes.get("1").points;
+  const again = lib.routeAll(flipped).routes.get("1").points;
+  check(
+    pts.length > 0 && pts.every((q) => Number.isFinite(q.x) && Number.isFinite(q.y)) && JSON.stringify(pts) === JSON.stringify(again),
+    "a device with a negative scale routes to a real path",
+  );
+
+  // Inside-out devices must still be found when the router looks for what is
+  // near a wire. They were once missed, which quietly moved wires on drawings
+  // like this one. The expected path below was recorded from the router before
+  // the fast lookup existed; if a deliberate routing change makes it wrong,
+  // record it again rather than dropping the check.
+  const inverted = lib.normalizeDoc({
+    devices: [
+      { uid: "d0", type: "ahu-controller", x: 880, y: 197, label: "", rotation: 180, scale: -0.58 },
+      { uid: "d1", type: "pelican-wiring-module", x: 283, y: 354, label: "", rotation: 180, scale: -0.63 },
+    ],
+    wires: [
+      { uid: "w0", from: { deviceUid: "d0", terminalId: "heat" }, to: { deviceUid: "d1", terminalId: "w" }, color: "#c92a2a", style: "solid", route: "elbow", label: "" },
+      { uid: "w1", from: { deviceUid: "d0", terminalId: "r" }, to: { deviceUid: "d1", terminalId: "y2" }, color: "#2b8a3e", style: "solid", route: "curve", label: "" },
+    ],
+  });
+  const was = "907.84,227.16 907.84,179.16 305.56,179.16 305.56,321.24 304.42,321.24";
+  const now = lib.routeAll(inverted).routes.get("w0").points.map((q) => `${q.x},${q.y}`).join(" ");
+  check(now === was, `inside-out devices are still seen when routing${now === was ? "" : `\n     expected ${was}\n     got      ${now}`}`);
+}
+
 if (failed) {
   console.log(`\n${failed} check(s) failed`);
   process.exit(1);
