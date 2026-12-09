@@ -6,10 +6,12 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import WORKER_CODE from "virtual:route-worker";
-import { createUsage, layoutKey, quickRoute, routeAll } from "./router.js";
+import { createUsage, layoutKey, quickRoute, routeAll, wireOrder } from "./router.js";
 
 const sameEnd = (a, b) =>
-  "deviceUid" in a ? "deviceUid" in b && a.deviceUid === b.deviceUid && a.terminalId === b.terminalId : !("deviceUid" in b) && a.x === b.x && a.y === b.y;
+  "deviceUid" in a
+    ? "deviceUid" in b && a.deviceUid === b.deviceUid && a.terminalId === b.terminalId
+    : !("deviceUid" in b) && a.wireUid === b.wireUid && a.x === b.x && a.y === b.y;
 
 const sameSpot = (a, b) => a && b && a.type === b.type && a.x === b.x && a.y === b.y && a.rotation === b.rotation && a.scale === b.scale;
 
@@ -85,15 +87,19 @@ export function useWireRoutes(doc, paused) {
     const before = new Map(routed.source.devices.map((d) => [d.uid, d]));
     const now = new Map(doc.devices.map((d) => [d.uid, d]));
     const oldWires = new Map(routed.source.wires.map((w) => [w.uid, w]));
-    const still = (end) => !("deviceUid" in end) || sameSpot(before.get(end.deviceUid), now.get(end.deviceUid));
     const map = new Map();
-    for (const w of doc.wires) {
+    const redrawn = new Set();
+    // A tied end moves with its host wire; a terminal end with its device.
+    const still = (end) =>
+      "wireUid" in end ? !redrawn.has(end.wireUid) : !("deviceUid" in end) || sameSpot(before.get(end.deviceUid), now.get(end.deviceUid));
+    for (const w of wireOrder(doc.wires)) {
       const prev = routed.routes.get(w.uid);
       const old = oldWires.get(w.uid);
       if (prev && old && old.route === w.route && sameEnd(old.from, w.from) && sameEnd(old.to, w.to) && still(w.from) && still(w.to)) {
         map.set(w.uid, prev);
       } else {
-        const q = quickRoute(w.from, w.to, doc.devices, w.route);
+        redrawn.add(w.uid);
+        const q = quickRoute(w.from, w.to, doc.devices, w.route, map);
         if (q) map.set(w.uid, q);
       }
     }

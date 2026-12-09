@@ -5,11 +5,11 @@ import { BelowLabel, DeviceView, WireStubs, WireView } from "./components/Canvas
 import { Palette } from "./components/Palette.jsx";
 import { IconButton, MenuItem, Segmented } from "./components/ui.jsx";
 import { DEVICE_BY_TYPE } from "./devices/library.jsx";
-import { EMPTY_DOC, WIRE_COLORS, colorAtTerminal, uid } from "./lib/diagram.js";
+import { EMPTY_DOC, WIRE_COLORS, colorAtEnd, detachLooseTies, uid } from "./lib/diagram.js";
 import { diagramFile, download, fileName, parseDiagramFile, svgMarkup, svgToPng } from "./lib/exporters.js";
-import { pushOutOfDevices, terminalPoint } from "./lib/geometry.js";
+import { nearestOnPolyline, pushOutOfDevices, terminalPoint } from "./lib/geometry.js";
 import { historyReducer, initialHistory } from "./lib/history.js";
-import { routeWire } from "./lib/router.js";
+import { junctionPoints, routeWire } from "./lib/router.js";
 import { useWireRoutes } from "./lib/routing.js";
 import * as store from "./lib/storage.js";
 import { BUILD_COMMIT, BUILD_DATE, VERSION } from "./version.js";
@@ -221,6 +221,8 @@ export default function App() {
     return routeWire(wiringFrom, { x: end.x, y: end.y }, doc.devices, wireStyle.route, usage);
   }, [wiringFrom, pointer, doc.devices, wireStyle.route, usage]);
 
+  const junctions = useMemo(() => junctionPoints(doc.wires, routes), [doc.wires, routes]);
+
   const endPoint = useCallback(
     (end) => {
       if (!("deviceUid" in end)) return { x: end.x, y: end.y };
@@ -317,11 +319,21 @@ export default function App() {
     const sel = selection;
     if (!sel) return;
     const d = latest.current.doc;
+    // Wires tied onto a deleted wire keep a free end where the tie was drawn.
+    const detach = (wires) =>
+      detachLooseTies(
+        wires.map((w) => {
+          const r = routes.get(w.uid);
+          if (!r || !("wireUid" in w.from || "wireUid" in w.to)) return w;
+          const pin = (end, p) => ("wireUid" in end ? { ...end, x: p.x, y: p.y } : end);
+          return { ...w, from: pin(w.from, r.a), to: pin(w.to, r.b) };
+        }),
+      );
     if (sel.kind === "device")
-      commit({ devices: d.devices.filter((x) => x.uid !== sel.uid), wires: d.wires.filter((w) => !touches(w, sel.uid)) });
-    else commit({ ...d, wires: d.wires.filter((w) => w.uid !== sel.uid) });
+      commit({ devices: d.devices.filter((x) => x.uid !== sel.uid), wires: detach(d.wires.filter((w) => !touches(w, sel.uid))) });
+    else commit({ ...d, wires: detach(d.wires.filter((w) => w.uid !== sel.uid)) });
     setSelection(null);
-  }, [selection, commit]);
+  }, [selection, commit, routes]);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -379,7 +391,7 @@ export default function App() {
       from,
       to,
       // Landing on a terminal that already has a wire takes that wire's color.
-      color: colorAtTerminal(doc.wires, to) ?? colorAtTerminal(doc.wires, from) ?? wireStyle.color,
+      color: colorAtEnd(doc.wires, to) ?? colorAtEnd(doc.wires, from) ?? wireStyle.color,
       style: wireStyle.style,
       route: wireStyle.route,
       label: "",
@@ -532,7 +544,16 @@ export default function App() {
   };
   handlers.current.wireDown = (e, wireUid) => {
     e.stopPropagation();
-    if (!wiringFrom) setSelection({ kind: "wire", uid: wireUid });
+    if (pointers.current.size >= 2) return; // second finger of a pinch
+    if (!wiringFrom) {
+      setSelection({ kind: "wire", uid: wireUid });
+      return;
+    }
+    // Tapping a wire while wiring ties the new wire onto it.
+    const host = routes.get(wireUid);
+    const tap = toWorld(e.clientX, e.clientY);
+    const p = host ? nearestOnPolyline(host.points, tap) : tap;
+    finishWire({ wireUid, x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 });
   };
   const stable = useMemo(
     () => ({
@@ -819,6 +840,9 @@ export default function App() {
                   <WireView key={w.uid} wire={w} route={r} selected={selection?.kind === "wire" && selection.uid === w.uid} onPointerDown={stable.wireDown} />
                 ) : null;
               })}
+              {junctions.map((j) => (
+                <circle key={`j-${j.x}-${j.y}`} cx={j.x} cy={j.y} r={5} fill={j.color} pointerEvents="none" />
+              ))}
               {preview && (
                 <path data-export-hide d={preview.d} fill="none" stroke={wireStyle.color} strokeWidth={2.6} strokeDasharray="6 4" strokeLinecap="round" pointerEvents="none" />
               )}
@@ -876,10 +900,10 @@ export default function App() {
               <span className="flex-1">
                 {fromName ? (
                   <>
-                    Wiring from <strong>{fromName}</strong> — tap any glowing point to add the wire, or tap empty space to end it there.
+                    Wiring from <strong>{fromName}</strong> — tap any glowing point to add the wire, tap a wire to tie onto it, or tap empty space to end it there.
                   </>
                 ) : (
-                  "Tap any glowing point to add the wire, or tap empty space to end it there."
+                  "Tap any glowing point to add the wire, tap a wire to tie onto it, or tap empty space to end it there."
                 )}
               </span>
               <button

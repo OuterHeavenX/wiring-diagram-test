@@ -70,11 +70,48 @@ export function terminalDir(device, def, terminalId) {
   return v;
 }
 
+/** Point on a polyline nearest to p. */
+export function nearestOnPolyline(points, p) {
+  return nearestSegment(points, p).point;
+}
+
+/** Nearest point on a polyline, and whether that part runs horizontally. */
+function nearestSegment(points, p) {
+  let best = points[0] ?? p;
+  let bestD = Infinity;
+  let horizontal = true;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1];
+    const b = points[i];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0;
+    const q = { x: a.x + dx * t, y: a.y + dy * t };
+    const d = (q.x - p.x) ** 2 + (q.y - p.y) ** 2;
+    if (d < bestD) {
+      bestD = d;
+      best = q;
+      horizontal = Math.abs(dx) >= Math.abs(dy);
+    }
+  }
+  return { point: best, horizontal };
+}
+
 /**
  * Resolves a wire end to { point, deviceUid, dir }. Free ends have
  * deviceUid/dir null. Returns null if the device or terminal is gone.
+ * A tied end ({ wireUid, x, y }) lands on the host wire's route (from
+ * `routes`), at the point nearest x,y; without a route it uses x,y.
  */
-export function resolveEnd(end, devices) {
+export function resolveEnd(end, devices, routes) {
+  if ("wireUid" in end) {
+    const host = routes?.get(end.wireUid);
+    if (!host) return { point: { x: end.x, y: end.y }, deviceUid: null, dir: null };
+    const near = nearestSegment(host.points, end);
+    // tieAxis: the way the host runs here; aimTie() picks a direction off it.
+    return { point: near.point, deviceUid: null, dir: null, tieAxis: near.horizontal ? "h" : "v" };
+  }
   if (!("deviceUid" in end)) return { point: { x: end.x, y: end.y }, deviceUid: null, dir: null };
   const device = devices.find((d) => d.uid === end.deviceUid);
   const def = device ? DEVICE_BY_TYPE.get(device.type) : undefined;
@@ -86,6 +123,7 @@ export function resolveEnd(end, devices) {
 
 /** Point just outside the device, straight out from the terminal, `gap + 12` away. */
 export function exitPoint(end, devices, gap) {
+  if (end.tieAxis && end.dir) return { x: end.point.x + end.dir.x * 16, y: end.point.y + end.dir.y * 16 };
   if (!end.deviceUid || !end.dir) return end.point;
   const device = devices.find((d) => d.uid === end.deviceUid);
   const def = device ? DEVICE_BY_TYPE.get(device.type) : undefined;
@@ -286,4 +324,14 @@ export function pushOutOfDevices(p, devices) {
     return options[0][1];
   }
   return p;
+}
+
+/** A tied end leaves its host wire at a right angle, on the side facing `other`. */
+export function aimTie(end, other) {
+  if (!end?.tieAxis || !other) return end;
+  const dir =
+    end.tieAxis === "h"
+      ? { x: 0, y: other.point.y < end.point.y ? -1 : 1 }
+      : { x: other.point.x < end.point.x ? -1 : 1, y: 0 };
+  return { ...end, dir };
 }

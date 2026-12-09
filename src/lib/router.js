@@ -7,9 +7,15 @@
 // penalty per bend + penalties for running alongside or crossing earlier
 // wires. If no clean path exists we retry with smaller clearances, and as a
 // last resort draw a simple elbow.
+//
+// Wires that are electrically one connection (they share a terminal, or one
+// is tied onto another) form a "net". Wires of the same net may run on top of
+// each other and split where they need to, like a real bundle, instead of
+// being pushed apart.
 
 import { DEVICE_BY_TYPE } from "../devices/library.jsx";
 import {
+  aimTie,
   curveControls,
   exitPoint,
   insideBox,
@@ -33,17 +39,65 @@ export function createUsage() {
   return { segs: [] };
 }
 
-export function addToUsage(usage, points) {
+export function addToUsage(usage, points, net) {
   for (let i = 1; i < points.length; i++) {
     const p = points[i - 1];
     const q = points[i];
     if (Math.hypot(q.x - p.x, q.y - p.y) < 0.5) continue;
-    usage.segs.push({ p, q });
+    usage.segs.push({ p, q, net });
   }
 }
 
+const endKey = (end) => ("deviceUid" in end ? `t:${end.deviceUid}:${end.terminalId}` : "wireUid" in end ? `w:${end.wireUid}` : null);
+
+/** Map of wire uid -> net id. Wires of one net are electrically connected. */
+export function wireNets(wires) {
+  const parent = new Map();
+  const find = (k) => {
+    let r = k;
+    while (parent.has(r) && parent.get(r) !== r) r = parent.get(r);
+    parent.set(k, r);
+    return r;
+  };
+  const join = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent.set(ra, rb);
+  };
+  for (const w of wires) {
+    find(`w:${w.uid}`);
+    for (const e of [w.from, w.to]) {
+      const k = endKey(e);
+      if (k) join(`w:${w.uid}`, k);
+    }
+  }
+  return new Map(wires.map((w) => [w.uid, find(`w:${w.uid}`)]));
+}
+
+/**
+ * Wires in an order where a wire comes after any wire it is tied onto, so the
+ * host's route is known first. Ties that loop back are routed as free ends.
+ */
+export function wireOrder(wires) {
+  const byUid = new Map(wires.map((w) => [w.uid, w]));
+  const out = [];
+  const state = new Map(); // 1 visiting, 2 done
+  const visit = (w) => {
+    if (state.get(w.uid)) return;
+    state.set(w.uid, 1);
+    for (const e of [w.from, w.to]) {
+      const host = "wireUid" in e ? byUid.get(e.wireUid) : undefined;
+      if (host && !state.get(host.uid)) visit(host);
+    }
+    state.set(w.uid, 2);
+    out.push(w);
+  };
+  for (const w of wires) visit(w);
+  return out;
+}
+
 /** Penalty for a new segment a-b given the wires already placed. */
-function crowdingCost(usage, a, b) {
+function crowdingCost(usage, a, b, net) {
   let cost = 0;
   const horiz = Math.abs(a.y - b.y) < 0.001;
   const vert = Math.abs(a.x - b.x) < 0.001;
@@ -52,6 +106,7 @@ function crowdingCost(usage, a, b) {
   const hi = horiz ? Math.max(a.x, b.x) : Math.max(a.y, b.y);
   const at = horiz ? a.y : a.x;
   for (const s of usage.segs) {
+    if (net !== undefined && s.net === net) continue; // same connection: may share
     const sHoriz = Math.abs(s.p.y - s.q.y) < 0.001;
     const sVert = Math.abs(s.p.x - s.q.x) < 0.001;
     if ((horiz && sHoriz) || (vert && sVert)) {
@@ -127,7 +182,7 @@ function createHeap() {
  * Shortest orthogonal path from `start` to `goal` avoiding `boxes`.
  * Returns the list of corner points, or null if there is none.
  */
-function gridRoute(start, goal, boxes, usage) {
+function gridRoute(start, goal, boxes, usage, net) {
   const xs = new Set([start.x, goal.x, (start.x + goal.x) / 2]);
   const ys = new Set([start.y, goal.y, (start.y + goal.y) / 2]);
   for (const b of boxes) {
@@ -231,7 +286,7 @@ function gridRoute(start, goal, boxes, usage) {
       }
       if (blocked) continue;
       const bend = dir !== 0 && dir !== ndir ? BEND_COST : 0;
-      const cost = dist[cur] + step + bend + hug + crowdingCost(nearby, here, there);
+      const cost = dist[cur] + step + bend + hug + crowdingCost(nearby, here, there, net);
       const next = id(nx, ny, ndir);
       if (cost < dist[next]) {
         dist[next] = cost;
@@ -261,10 +316,12 @@ function pathFor(points, route, clearance) {
  * where a/b are the terminal points and stubA/stubB where the wire meets the
  * device edge. Returns null if an end can't be found (device deleted).
  */
-export function routeWire(from, to, devices, route, usage) {
-  const A = resolveEnd(from, devices);
-  const B = resolveEnd(to, devices);
-  if (!A || !B) return null;
+export function routeWire(from, to, devices, route, usage, net, routes) {
+  const A0 = resolveEnd(from, devices, routes);
+  const B0 = resolveEnd(to, devices, routes);
+  if (!A0 || !B0) return null;
+  const A = aimTie(A0, B0);
+  const B = aimTie(B0, A0);
   const result = (d, points, stubA, stubB) => ({ d, points, labelPoint: midpointAlong(points), a: A.point, b: B.point, stubA, stubB });
 
   if (route === "curve") {
@@ -296,7 +353,7 @@ export function routeWire(from, to, devices, route, usage) {
         (b.left < window.right && b.right > window.left && b.top < window.bottom && b.bottom > window.top),
     );
     for (const set of near.length === boxes.length ? [boxes] : [near, boxes]) {
-      const corners = gridRoute(start, goal, set, usage);
+      const corners = gridRoute(start, goal, set, usage, net);
       if (!corners) continue;
       const points = simplifyPoints([A.point, ...corners, B.point]);
       // Final check against every device; the first/last leg may cross its own device.
@@ -321,10 +378,12 @@ export function routeWire(from, to, devices, route, usage) {
 }
 
 /** Quick route with no avoidance, used for wires on a device being dragged. */
-export function quickRoute(from, to, devices, route) {
-  const A = resolveEnd(from, devices);
-  const B = resolveEnd(to, devices);
-  if (!A || !B) return null;
+export function quickRoute(from, to, devices, route, routes) {
+  const A0 = resolveEnd(from, devices, routes);
+  const B0 = resolveEnd(to, devices, routes);
+  if (!A0 || !B0) return null;
+  const A = aimTie(A0, B0);
+  const B = aimTie(B0, A0);
   const stubA = stubPoint(A, devices);
   const stubB = stubPoint(B, devices);
   if (route !== "elbow") {
@@ -356,11 +415,13 @@ export function quickRoute(from, to, devices, route) {
 export function routeAll(doc) {
   const usage = createUsage();
   const routes = new Map();
-  for (const w of doc.wires) {
-    const r = routeWire(w.from, w.to, doc.devices, w.route, usage);
+  const nets = wireNets(doc.wires);
+  for (const w of wireOrder(doc.wires)) {
+    const net = nets.get(w.uid);
+    const r = routeWire(w.from, w.to, doc.devices, w.route, usage, net, routes);
     if (r) {
       routes.set(w.uid, r);
-      addToUsage(usage, r.points);
+      addToUsage(usage, r.points, net);
     }
   }
   return { routes, usage };
@@ -378,8 +439,72 @@ export function layoutKey(doc) {
   }
   k += "|";
   for (const w of doc.wires) {
-    const e = (end) => ("deviceUid" in end ? `${end.deviceUid}:${end.terminalId}` : `${end.x}:${end.y}`);
+    const e = (end) => ("deviceUid" in end ? `${end.deviceUid}:${end.terminalId}` : "wireUid" in end ? `${end.wireUid}@${end.x}:${end.y}` : `${end.x}:${end.y}`);
     k += `${w.uid},${e(w.from)},${e(w.to)},${w.route};`;
   }
   return k;
+}
+
+/**
+ * Junction dots: points where wires of one net branch (three or more
+ * directions of wire meet), plus every point where a wire is tied onto
+ * another. Terminals already show a dot, so they're left out.
+ * Returns [{ x, y, color }].
+ */
+export function junctionPoints(wires, routes) {
+  const nets = wireNets(wires);
+  const byNet = new Map();
+  const terminals = new Set();
+  const key = (p) => `${Math.round(p.x * 2)}:${Math.round(p.y * 2)}`;
+  for (const w of wires) {
+    const r = routes.get(w.uid);
+    if (!r) continue;
+    const net = nets.get(w.uid);
+    if (!byNet.has(net)) byNet.set(net, { segs: [], color: w.color, ties: [] });
+    const entry = byNet.get(net);
+    for (let i = 1; i < r.points.length; i++) {
+      const p = r.points[i - 1];
+      const q = r.points[i];
+      if (Math.abs(p.x - q.x) < 0.01 || Math.abs(p.y - q.y) < 0.01) entry.segs.push({ p, q, color: w.color });
+    }
+    if ("deviceUid" in w.from) terminals.add(key(r.a));
+    if ("deviceUid" in w.to) terminals.add(key(r.b));
+    if ("wireUid" in w.from) entry.ties.push({ ...r.a, color: w.color });
+    if ("wireUid" in w.to) entry.ties.push({ ...r.b, color: w.color });
+  }
+  const out = [];
+  const seen = new Set();
+  const add = (p, color) => {
+    const k = key(p);
+    if (seen.has(k) || terminals.has(k)) return;
+    seen.add(k);
+    out.push({ x: p.x, y: p.y, color });
+  };
+  for (const { segs, color, ties } of byNet.values()) {
+    for (const t of ties) add(t, t.color);
+    if (segs.length < 3) continue;
+    const near = (a, b) => Math.abs(a - b) < 0.5;
+    for (const s of segs) {
+      for (const v of [s.p, s.q]) {
+        // Directions of this net's wire leaving v: 1 left, 2 right, 4 up, 8 down.
+        let dirs = 0;
+        for (const o of segs) {
+          if (near(o.p.y, o.q.y) && near(o.p.y, v.y)) {
+            const lo = Math.min(o.p.x, o.q.x);
+            const hi = Math.max(o.p.x, o.q.x);
+            if (lo < v.x - 0.5 && hi > v.x - 0.5) dirs |= 1;
+            if (hi > v.x + 0.5 && lo < v.x + 0.5) dirs |= 2;
+          } else if (near(o.p.x, o.q.x) && near(o.p.x, v.x)) {
+            const lo = Math.min(o.p.y, o.q.y);
+            const hi = Math.max(o.p.y, o.q.y);
+            if (lo < v.y - 0.5 && hi > v.y - 0.5) dirs |= 4;
+            if (hi > v.y + 0.5 && lo < v.y + 0.5) dirs |= 8;
+          }
+        }
+        const count = (dirs & 1) + ((dirs >> 1) & 1) + ((dirs >> 2) & 1) + ((dirs >> 3) & 1);
+        if (count >= 3) add(v, s.color);
+      }
+    }
+  }
+  return out;
 }
