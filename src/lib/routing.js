@@ -34,13 +34,24 @@ export function useWireRoutes(doc, paused) {
   const key = layoutKey(doc);
   const [routed, setRouted] = useState(() => ({ key: null, routes: new Map(), usage: createUsage(), source: { devices: [], wires: [] } }));
   const job = useRef({ worker: null, busy: false, id: 0, waiters: [] });
-  const latestKey = useRef(key);
-  latestKey.current = key;
 
   // Layout effect: small diagrams finish before the screen paints (no flicker).
   useLayoutEffect(() => {
-    if (paused || routed.key === key) return;
     const j = job.current;
+    if (paused) return;
+    if (routed.key === key) {
+      // These routes already match the drawing (the move was undone, or the
+      // device went back where it was). Anything still in flight is for a
+      // layout we no longer want: drop it, or its late answer would replace
+      // these good routes and nothing would ever ask for them again.
+      if (j.busy) {
+        j.id++;
+        j.busy = false;
+        j.worker?.terminate();
+        j.worker = null;
+      }
+      return;
+    }
     const id = ++j.id;
     const source = doc;
     const finish = (routes, usage) => {
@@ -71,16 +82,25 @@ export function useWireRoutes(doc, paused) {
       finish(r.routes, r.usage);
     };
     j.worker.postMessage({ id, doc });
-  }, [key, paused]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [key, paused, routed.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => () => job.current.worker?.terminate(), []);
+  // Going away: stop the worker and let go of anyone still waiting.
+  useEffect(
+    () => () => {
+      const j = job.current;
+      j.worker?.terminate();
+      j.worker = null;
+      j.waiters.splice(0).forEach((fn) => fn());
+    },
+    [],
+  );
 
   // Resolve anyone waiting for up-to-date routes (exports).
   useEffect(() => {
-    if (routed.key !== latestKey.current) return;
+    if (routed.key !== key) return;
     const w = job.current.waiters.splice(0);
-    requestAnimationFrame(() => w.forEach((fn) => fn()));
-  }, [routed]);
+    if (w.length) requestAnimationFrame(() => w.forEach((fn) => fn()));
+  }, [routed, key]);
 
   const routes = useMemo(() => {
     if (routed.key === key) return routed.routes;
@@ -107,7 +127,23 @@ export function useWireRoutes(doc, paused) {
   }, [routed, doc, key]);
 
   const ready = routed.key === key;
-  const whenReady = () =>
-    ready ? Promise.resolve() : new Promise((resolve) => job.current.waiters.push(resolve));
+  /** Resolves true once the routes match the drawing, or false if `ms` passes first. */
+  const whenReady = (ms = 20000) => {
+    if (ready) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let timer = null;
+      const waiter = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      timer = setTimeout(() => {
+        const list = job.current.waiters;
+        const i = list.indexOf(waiter);
+        if (i >= 0) list.splice(i, 1);
+        resolve(false);
+      }, ms);
+      job.current.waiters.push(waiter);
+    });
+  };
   return { routes, usage: routed.usage, ready, whenReady };
 }

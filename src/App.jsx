@@ -25,6 +25,13 @@ const touches = (wire, deviceUid) =>
 /** While wiring, a tap this close to a wire (in screen pixels) ties onto it. */
 const TIE_REACH_PX = 24;
 
+// How far a press must travel before it counts as a drag rather than a tap.
+// Fingers wobble more than a mouse, so touch gets more room.
+const DRAG_SLOP_PX = 6;
+const DRAG_SLOP_TOUCH_PX = 10;
+const movedEnough = (g, e) =>
+  Math.abs(e.clientX - g.startX) + Math.abs(e.clientY - g.startY) > (g.touch ? DRAG_SLOP_TOUCH_PX : DRAG_SLOP_PX);
+
 // Spots around the screen center where new devices land, so they don't stack.
 const DROP_SPOTS = [
   [0, 0],
@@ -433,104 +440,61 @@ export default function App() {
   };
 
   // ---------- pointer handling ----------
+  // Nothing is committed while a finger is down. A press is remembered, and
+  // acted on only when it lifts without having moved; if it moves first it
+  // becomes a pan or a device drag, and if a second finger arrives it is
+  // dropped. So a pinch, a pan or a mis-grab can never save a wire.
+
   /** Ends a device drag, adding one undo step if it moved. */
-  const endDrag = () => {
-    const g = gesture.current;
+  const endDrag = (g) => {
     if (g?.kind === "device" && g.moved) dispatch({ type: "checkpoint", before: g.before });
     setDragging(null);
   };
 
-  // Capture phase, so fingers that land on devices are counted for pinch too.
-  const onPointerDownCapture = (e) => {
-    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointers.current.size === 2) {
-      endDrag();
-      gesture.current = null;
-    }
-  };
-
-  const onPointerMove = (e) => {
-    const before = pointers.current.get(e.pointerId);
-    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointers.current.size === 2 && before) {
-      // Pinch zoom around the midpoint of the two fingers.
-      const [p1, p2] = [...pointers.current.values()];
-      const other = p1.x === e.clientX && p1.y === e.clientY ? p2 : p1;
-      const was = Math.hypot(before.x - other.x, before.y - other.y);
-      const now = Math.hypot(e.clientX - other.x, e.clientY - other.y);
-      const r = svgRef.current?.getBoundingClientRect();
-      if (!r || was === 0) return;
-      const mx = (e.clientX + other.x) / 2 - r.left;
-      const my = (e.clientY + other.y) / 2 - r.top;
-      const pmx = (before.x + other.x) / 2 - r.left;
-      const pmy = (before.y + other.y) / 2 - r.top;
-      setView((v) => {
-        const k = clampZoom(v.k * (now / was));
-        const wx = (pmx - v.x) / v.k;
-        const wy = (pmy - v.y) / v.k;
-        return { k, x: mx - wx * k, y: my - wy * k };
-      });
-      return;
-    }
-    const world = toWorld(e.clientX, e.clientY);
-    if (wiringFrom) setPointer(world);
-    const g = gesture.current;
-    if (!g) return;
-    if (g.kind === "pan") {
-      const dx = e.clientX - g.startX;
-      const dy = e.clientY - g.startY;
-      if (Math.abs(dx) + Math.abs(dy) > 4) g.moved = true;
-      setView((v) => ({ ...v, x: g.viewX + dx, y: g.viewY + dy }));
-    } else if (g.kind === "device") {
-      const x = snapTo(world.x - g.dx);
-      const y = snapTo(world.y - g.dy);
-      if (!g.moved) {
-        g.moved = true;
-        setDragging(g.uid);
-      }
-      dispatch({ type: "set", update: (d) => ({ ...d, devices: d.devices.map((v) => (v.uid === g.uid ? { ...v, x, y } : v)) }) });
-    }
-  };
-
-  const onPointerUp = (e) => {
-    pointers.current.delete(e.pointerId);
-    const g = gesture.current;
-    if (g?.kind === "device") endDrag();
-    if (g?.kind === "pan" && !g.moved) setSelection(null);
-    gesture.current = null;
-  };
-
-  const onBackgroundDown = (e) => {
-    if (pointers.current.size >= 2) return; // second finger of a pinch
-    if (wiringFrom) {
-      const p = toWorld(e.clientX, e.clientY);
-      // A tap that just misses a wire ties onto it (fingers are wide);
-      // only a tap well clear of every wire leaves a loose end.
-      const reach = TIE_REACH_PX / view.k;
-      let near = null;
-      let nearDist = reach;
-      for (const w of doc.wires) {
-        const r = routes.get(w.uid);
-        const dist = r ? distanceToPolyline(r.points, p) : Infinity;
-        if (dist <= nearDist) {
-          nearDist = dist;
-          near = w.uid;
-        }
-      }
-      if (near) tieOnto(near, p);
-      else finishWire({ x: snapTo(p.x), y: snapTo(p.y) });
-      return;
-    }
-    gesture.current = { kind: "pan", startX: e.clientX, startY: e.clientY, viewX: view.x, viewY: view.y, moved: false };
+  /** Remembers a press. onPointerMove and onPointerUp decide what it meant. */
+  const press = (e, on, extra) => {
+    gesture.current = {
+      kind: "press",
+      on, // "background" | "device" | "terminal" | "wire"
+      pointerId: e.pointerId,
+      touch: e.pointerType !== "mouse",
+      startX: e.clientX,
+      startY: e.clientY,
+      viewX: view.x,
+      viewY: view.y,
+      moved: false,
+      ...extra,
+    };
     svgRef.current?.setPointerCapture?.(e.pointerId);
   };
 
-  // Handlers for memoized children go through a ref so their identity never changes.
-  const handlers = useRef({});
-  handlers.current.deviceDown = (e, device) => {
-    e.stopPropagation();
-    if (pointers.current.size >= 2) return; // second finger of a pinch
-    if (wiringFrom) {
+  const terminalTap = (deviceUid, terminalId) => {
+    if (!wiringFrom) {
+      setWiringFrom({ deviceUid, terminalId });
+      setSelection({ kind: "device", uid: deviceUid });
+      return;
+    }
+    if (wiringFrom.deviceUid === deviceUid && wiringFrom.terminalId === terminalId) {
+      setWiringFrom(null);
+      setPointer(null);
+      return;
+    }
+    finishWire({ deviceUid, terminalId });
+  };
+
+  /** Acts on a press that lifted without turning into a drag. */
+  const tapped = (g, e) => {
+    if (g.on === "terminal") {
+      terminalTap(g.deviceUid, g.terminalId);
+      return;
+    }
+    if (g.on === "device") {
+      const device = doc.devices.find((x) => x.uid === g.deviceUid);
+      if (!device) return;
+      if (!wiringFrom) {
+        setSelection({ kind: "device", uid: device.uid });
+        return;
+      }
       // Tapping a device body while wiring lands on its nearest terminal.
       const def = DEVICE_BY_TYPE.get(device.type);
       if (!def || def.terminals.length === 0) return;
@@ -549,39 +513,165 @@ export default function App() {
       if (best) finishWire({ deviceUid: device.uid, terminalId: best });
       return;
     }
-    setSelection({ kind: "device", uid: device.uid });
-    const p = toWorld(e.clientX, e.clientY);
-    gesture.current = { kind: "device", uid: device.uid, dx: p.x - device.x, dy: p.y - device.y, moved: false, before: doc };
-    svgRef.current?.setPointerCapture?.(e.pointerId);
-  };
-  handlers.current.terminal = (deviceUid, terminalId) => {
-    if (pointers.current.size >= 2) return; // second finger of a pinch
+    if (g.on === "wire") {
+      // Tapping a wire while wiring ties the new wire onto it.
+      if (wiringFrom) tieOnto(g.wireUid, toWorld(e.clientX, e.clientY));
+      else setSelection({ kind: "wire", uid: g.wireUid });
+      return;
+    }
+    // Empty canvas.
     if (!wiringFrom) {
-      setWiringFrom({ deviceUid, terminalId });
-      setSelection({ kind: "device", uid: deviceUid });
+      setSelection(null);
       return;
     }
-    if (wiringFrom.deviceUid === deviceUid && wiringFrom.terminalId === terminalId) {
-      setWiringFrom(null);
-      setPointer(null);
+    const p = toWorld(e.clientX, e.clientY);
+    // A tap that just misses a wire ties onto it (fingers are wide);
+    // only a tap well clear of every wire leaves a loose end.
+    const reach = TIE_REACH_PX / view.k;
+    let near = null;
+    let nearDist = reach;
+    for (const w of doc.wires) {
+      const r = routes.get(w.uid);
+      const dist = r ? distanceToPolyline(r.points, p) : Infinity;
+      if (dist <= nearDist) {
+        nearDist = dist;
+        near = w.uid;
+      }
+    }
+    if (near) tieOnto(near, p);
+    else finishWire({ x: snapTo(p.x), y: snapTo(p.y) });
+  };
+
+  // Capture phase, so fingers that land on devices are counted for pinch too.
+  const onPointerDownCapture = (e) => {
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.current.size === 2) {
+      endDrag(gesture.current);
+      gesture.current = null; // a second finger cancels what the first started
+    }
+  };
+
+  const onPointerMove = (e) => {
+    // Only pointers that actually went down are tracked. A hovering mouse,
+    // trackpad or Pencil fires moves but never an up, so remembering it would
+    // leave the canvas thinking a finger was down for good.
+    const before = pointers.current.get(e.pointerId);
+    if (before) pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (before && pointers.current.size === 2) {
+      // Pinch zoom around the midpoint of the two fingers.
+      let other = null;
+      for (const [id, p] of pointers.current) if (id !== e.pointerId) other = p;
+      const r = svgRef.current?.getBoundingClientRect();
+      if (!other || !r) return;
+      const was = Math.hypot(before.x - other.x, before.y - other.y);
+      const now = Math.hypot(e.clientX - other.x, e.clientY - other.y);
+      if (was === 0 || now === 0) return;
+      const mx = (e.clientX + other.x) / 2 - r.left;
+      const my = (e.clientY + other.y) / 2 - r.top;
+      const pmx = (before.x + other.x) / 2 - r.left;
+      const pmy = (before.y + other.y) / 2 - r.top;
+      setView((v) => {
+        const k = clampZoom(v.k * (now / was));
+        const wx = (pmx - v.x) / v.k;
+        const wy = (pmy - v.y) / v.k;
+        return { k, x: mx - wx * k, y: my - wy * k };
+      });
       return;
     }
-    finishWire({ deviceUid, terminalId });
+    const world = toWorld(e.clientX, e.clientY);
+    if (wiringFrom) setPointer(world);
+    const g = gesture.current;
+    if (!g || g.pointerId !== e.pointerId) return;
+    if (g.kind === "press") {
+      if (!movedEnough(g, e)) return; // still a tap as far as we know
+      if (g.on === "background") {
+        // Start panning from here, so the view doesn't jump by the slop.
+        g.kind = "pan";
+        g.startX = e.clientX;
+        g.startY = e.clientY;
+        g.viewX = view.x;
+        g.viewY = view.y;
+      } else if (g.deviceUid) {
+        const d = doc.devices.find((x) => x.uid === g.deviceUid);
+        if (!d) {
+          gesture.current = null;
+          return;
+        }
+        // Grab it where it is now, so it doesn't jump by the slop either.
+        g.kind = "device";
+        g.uid = d.uid;
+        g.dx = world.x - d.x;
+        g.dy = world.y - d.y;
+        g.before = doc;
+        setSelection({ kind: "device", uid: d.uid });
+      } else {
+        gesture.current = null; // a wire has nothing to drag
+        return;
+      }
+    }
+    if (g.kind === "pan") {
+      setView((v) => ({ ...v, x: g.viewX + (e.clientX - g.startX), y: g.viewY + (e.clientY - g.startY) }));
+    } else if (g.kind === "device") {
+      const x = snapTo(world.x - g.dx);
+      const y = snapTo(world.y - g.dy);
+      if (!g.moved) {
+        g.moved = true;
+        setDragging(g.uid);
+      }
+      dispatch({ type: "set", update: (d) => ({ ...d, devices: d.devices.map((v) => (v.uid === g.uid ? { ...v, x, y } : v)) }) });
+    }
+  };
+
+  const onPointerUp = (e) => {
+    pointers.current.delete(e.pointerId);
+    const g = gesture.current;
+    if (!g || g.pointerId !== e.pointerId) return;
+    gesture.current = null;
+    if (g.kind === "device") endDrag(g);
+    else if (g.kind === "press") tapped(g, e);
+  };
+
+  // A cancelled press (the browser took the gesture over) commits nothing.
+  const onPointerCancel = (e) => {
+    pointers.current.delete(e.pointerId);
+    const g = gesture.current;
+    if (!g || g.pointerId !== e.pointerId) return;
+    gesture.current = null;
+    if (g.kind === "device") endDrag(g);
+  };
+
+  const onLostPointerCapture = (e) => pointers.current.delete(e.pointerId);
+
+  const onBackgroundDown = (e) => {
+    if (pointers.current.size >= 2) return; // second finger of a pinch
+    press(e, "background");
+  };
+
+  // Handlers for memoized children go through a ref so their identity never changes.
+  const handlers = useRef({});
+  handlers.current.deviceDown = (e, device) => {
+    e.stopPropagation();
+    if (pointers.current.size >= 2) return; // second finger of a pinch
+    press(e, "device", { deviceUid: device.uid });
+  };
+  handlers.current.terminal = (deviceUid, terminalId, e) => {
+    if (!e) {
+      terminalTap(deviceUid, terminalId); // keyboard
+      return;
+    }
+    if (pointers.current.size >= 2) return; // second finger of a pinch
+    // Carries the device too, so sliding off a terminal drags the device.
+    press(e, "terminal", { deviceUid, terminalId });
   };
   handlers.current.wireDown = (e, wireUid) => {
     e.stopPropagation();
     if (pointers.current.size >= 2) return; // second finger of a pinch
-    if (!wiringFrom) {
-      setSelection({ kind: "wire", uid: wireUid });
-      return;
-    }
-    // Tapping a wire while wiring ties the new wire onto it.
-    tieOnto(wireUid, toWorld(e.clientX, e.clientY));
+    press(e, "wire", { wireUid });
   };
   const stable = useMemo(
     () => ({
       deviceDown: (e, d) => handlers.current.deviceDown(e, d),
-      terminal: (u, t) => handlers.current.terminal(u, t),
+      terminal: (u, t, e) => handlers.current.terminal(u, t, e),
       wireDown: (e, u) => handlers.current.wireDown(e, u),
     }),
     [],
@@ -640,7 +730,10 @@ export default function App() {
 
   const exportSvg = async () => {
     setMenu("none");
-    await whenReady();
+    if (!(await whenReady())) {
+      showError(new Error("Still working out the wire routes. Give it a moment and export again."));
+      return;
+    }
     if (!svgRef.current) return;
     const { bounds, name } = latest.current;
     const markup = svgMarkup(svgRef.current, bounds, name);
@@ -649,7 +742,10 @@ export default function App() {
 
   const exportPng = async () => {
     setMenu("none");
-    await whenReady();
+    if (!(await whenReady())) {
+      showError(new Error("Still working out the wire routes. Give it a moment and export again."));
+      return;
+    }
     if (!svgRef.current) return;
     const { bounds, name } = latest.current;
     try {
@@ -863,7 +959,8 @@ export default function App() {
             onPointerDownCapture={onPointerDownCapture}
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
-            onPointerCancel={onPointerUp}
+            onPointerCancel={onPointerCancel}
+            onLostPointerCapture={onLostPointerCapture}
           >
             <defs>
               <pattern id="grid-small" width="20" height="20" patternUnits="userSpaceOnUse">

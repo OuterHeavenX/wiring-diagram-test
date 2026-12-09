@@ -162,7 +162,7 @@ export const DeviceView = memo(function DeviceView({ device, def, selected, wiri
                 }}
                 onPointerDown={(e) => {
                   e.stopPropagation();
-                  onTerminal(device.uid, t.id);
+                  onTerminal(device.uid, t.id, e);
                 }}
                 style={{ cursor: "crosshair" }}
               />
