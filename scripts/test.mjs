@@ -84,6 +84,32 @@ for (const w of sample.wires.filter((x) => x.route === "elbow")) {
 }
 check(lib.layoutKey(sample) === lib.layoutKey({ ...sample, wires: sample.wires.map((w) => ({ ...w, color: "#f00", label: "x" })) }), "color/label changes don't trigger rerouting");
 
+// Quick routes (used while dragging) leave a terminal the way it faces, so
+// they don't run hidden behind the device.
+{
+  const zc = lib.DEVICE_BY_TYPE.get("zone-controller");
+  const zDev = { uid: "z", type: zc.type, x: 0, y: 0, label: "", rotation: 0, scale: 1 };
+  const xf = { uid: "x", type: "transformer", x: -500, y: 300, label: "", rotation: 0, scale: 1 };
+  const box = lib.obstacleBoxes([zDev], 0)[0];
+  const down = zc.terminals.filter((t) => (t.dir ?? zc.defaultTerminalDir) === "down" || t.y >= zc.h - 40);
+  let hidden = 0;
+  for (const t of down) {
+    const q = lib.quickRoute({ deviceUid: "z", terminalId: t.id }, { deviceUid: "x", terminalId: "r" }, [zDev, xf], "elbow");
+    if (!q) continue;
+    if (!(q.points[1].x === q.points[0].x && q.points[1].y > q.points[0].y)) hidden++; // first leg heads down
+    for (let i = 2; i < q.points.length; i++) if (lib.segmentHitsBox(q.points[i - 1], q.points[i], box)) hidden++;
+  }
+  check(down.length > 0 && hidden === 0, `quick routes stay out from behind the controller (${down.length} terminals)`);
+}
+
+// New wires take the color of a wire already on the terminal.
+{
+  const ws = [{ uid: "1", from: { deviceUid: "a", terminalId: "r" }, to: { deviceUid: "b", terminalId: "24v" }, color: "#d92b2b" }];
+  check(lib.colorAtTerminal(ws, { deviceUid: "b", terminalId: "24v" }) === "#d92b2b", "terminal with a wire gives its color");
+  check(lib.colorAtTerminal(ws, { deviceUid: "b", terminalId: "c" }) === null, "empty terminal gives no color");
+  check(lib.colorAtTerminal(ws, { x: 0, y: 0 }) === null, "free end gives no color");
+}
+
 // Exports.
 check(lib.fileName("Unit 3/4: RTU #2", "svg") === "Unit 34 RTU 2.svg", "file names are made safe");
 check(lib.pngScale(1000, 1000) === 2 && lib.pngScale(6000, 6000) * 6000 * lib.pngScale(6000, 6000) * 6000 <= 16_000_001, "PNG size stays within phone limits");

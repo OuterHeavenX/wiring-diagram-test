@@ -325,8 +325,31 @@ export function quickRoute(from, to, devices, route) {
   const A = resolveEnd(from, devices);
   const B = resolveEnd(to, devices);
   if (!A || !B) return null;
-  const s = simplePath(A.point, B.point, route, A.dir, B.dir);
-  return { d: s.d, points: s.points, labelPoint: midpointAlong(s.points), a: A.point, b: B.point, stubA: A.point, stubB: B.point };
+  const stubA = stubPoint(A, devices);
+  const stubB = stubPoint(B, devices);
+  if (route !== "elbow") {
+    const s = simplePath(A.point, B.point, route, A.dir, B.dir);
+    return { d: s.d, points: s.points, labelPoint: midpointAlong(s.points), a: A.point, b: B.point, stubA, stubB };
+  }
+  // Leave each terminal the way it faces, out past the device edge, so the
+  // wire never runs hidden behind the device it starts from.
+  const ea = exitPoint(A, devices, 4);
+  const eb = exitPoint(B, devices, 4);
+  const vertical = (end) => !!end.dir && end.dir.y !== 0;
+  const mid = [];
+  if (vertical(A) && vertical(B)) {
+    const my = (ea.y + eb.y) / 2;
+    mid.push({ x: ea.x, y: my }, { x: eb.x, y: my });
+  } else if (!vertical(A) && !vertical(B) && A.dir && B.dir) {
+    const mx = (ea.x + eb.x) / 2;
+    mid.push({ x: mx, y: ea.y }, { x: mx, y: eb.y });
+  } else if (vertical(A) || (!A.dir && B.dir && !vertical(B))) {
+    mid.push({ x: ea.x, y: eb.y });
+  } else {
+    mid.push({ x: eb.x, y: ea.y });
+  }
+  const points = simplifyPoints([A.point, ea, ...mid, eb, B.point]);
+  return { d: roundedPath(points, 16), points, labelPoint: midpointAlong(points), a: A.point, b: B.point, stubA, stubB };
 }
 
 /** Routes every wire in order. Returns { routes: Map(uid -> route), usage }. */

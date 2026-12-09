@@ -5,7 +5,7 @@ import { BelowLabel, DeviceView, WireStubs, WireView } from "./components/Canvas
 import { Palette } from "./components/Palette.jsx";
 import { IconButton, MenuItem, Segmented } from "./components/ui.jsx";
 import { DEVICE_BY_TYPE } from "./devices/library.jsx";
-import { EMPTY_DOC, WIRE_COLORS, uid } from "./lib/diagram.js";
+import { EMPTY_DOC, WIRE_COLORS, colorAtTerminal, uid } from "./lib/diagram.js";
 import { diagramFile, download, fileName, parseDiagramFile, svgMarkup, svgToPng } from "./lib/exporters.js";
 import { pushOutOfDevices, terminalPoint } from "./lib/geometry.js";
 import { historyReducer, initialHistory } from "./lib/history.js";
@@ -373,11 +373,13 @@ export default function App() {
 
   const finishWire = (to) => {
     if (!wiringFrom) return;
+    const from = { deviceUid: wiringFrom.deviceUid, terminalId: wiringFrom.terminalId };
     const wire = {
       uid: uid(),
-      from: { deviceUid: wiringFrom.deviceUid, terminalId: wiringFrom.terminalId },
+      from,
       to,
-      color: wireStyle.color,
+      // Landing on a terminal that already has a wire takes that wire's color.
+      color: colorAtTerminal(doc.wires, to) ?? colorAtTerminal(doc.wires, from) ?? wireStyle.color,
       style: wireStyle.style,
       route: wireStyle.route,
       label: "",

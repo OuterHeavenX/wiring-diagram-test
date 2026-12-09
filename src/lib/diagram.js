@@ -108,3 +108,18 @@ export function normalizeDoc(input) {
   }
   return { devices, wires };
 }
+
+/**
+ * Color of a wire already connected to this terminal (the most recent one),
+ * or null. Free ends never match.
+ */
+export function colorAtTerminal(wires, end) {
+  if (!end || !("deviceUid" in end)) return null;
+  for (let i = wires.length - 1; i >= 0; i--) {
+    const w = wires[i];
+    for (const e of [w.from, w.to]) {
+      if ("deviceUid" in e && e.deviceUid === end.deviceUid && e.terminalId === end.terminalId) return w.color;
+    }
+  }
+  return null;
+}
