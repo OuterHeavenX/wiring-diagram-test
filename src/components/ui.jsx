@@ -1,12 +1,12 @@
 // Small shared buttons.
 
 /** Full-width item in the ⋯ menu. */
-export function MenuItem({ label, onClick, danger }) {
+export function MenuItem({ label, onClick, danger, accent }) {
   return (
     <button
       type="button"
       onClick={onClick}
-      className={`rounded-lg px-2 py-2 text-left hover:bg-[var(--surface-2)] ${danger ? "font-semibold text-red-300" : ""}`}
+      className={`rounded-lg px-2 py-2 text-left hover:bg-[var(--surface-2)] ${danger ? "font-semibold text-red-300" : ""} ${accent ? "font-semibold text-[var(--accent)]" : ""}`}
     >
       {label}
     </button>

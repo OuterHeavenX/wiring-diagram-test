@@ -12,6 +12,7 @@ import { historyReducer, initialHistory } from "./lib/history.js";
 import { junctionPoints, routeWire } from "./lib/router.js";
 import { useWireRoutes } from "./lib/routing.js";
 import * as store from "./lib/storage.js";
+import { checkForUpdate, installUpdate } from "./lib/updates.js";
 import { BUILD_COMMIT, BUILD_DATE, VERSION } from "./version.js";
 
 const MIN_ZOOM = 0.2;
@@ -43,6 +44,7 @@ export default function App() {
   const [hist, dispatch] = useReducer(historyReducer, EMPTY_DOC, initialHistory);
   const doc = hist.doc;
   const [selection, setSelection] = useState(null); // { kind: "device"|"wire", uid }
+  const [update, setUpdate] = useState({ status: "idle" }); // idle | checking | current | available | installing | error
   const [wiringFrom, setWiringFrom] = useState(null); // { deviceUid, terminalId }
   const [pointer, setPointer] = useState(null); // world point while wiring
   const [wireStyle, setWireStyle] = useState({ color: "#d92b2b", style: "solid", route: "elbow" });
@@ -772,6 +774,32 @@ export default function App() {
                   }}
                 />
                 <MenuItem label={confirmDelete ? "Tap again to delete this diagram" : "Delete this diagram"} danger={confirmDelete} onClick={deleteCurrent} />
+                <MenuItem
+                  label={
+                    update.status === "checking" ? "Checking for updates…"
+                    : update.status === "current" ? `Up to date (v${VERSION}) · check again`
+                    : update.status === "available" ? `Update to v${update.version} — tap to install`
+                    : update.status === "installing" ? "Updating…"
+                    : update.status === "error" ? "Couldn't check (offline?) · try again"
+                    : "Check for updates"
+                  }
+                  accent={update.status === "available"}
+                  onClick={async () => {
+                    if (update.status === "checking" || update.status === "installing") return;
+                    if (update.status === "available") {
+                      if (!saveNow()) return;
+                      setUpdate({ status: "installing" });
+                      installUpdate();
+                      return;
+                    }
+                    setUpdate({ status: "checking" });
+                    try {
+                      setUpdate(await checkForUpdate());
+                    } catch {
+                      setUpdate({ status: "error" });
+                    }
+                  }}
+                />
                 <p className="mono mt-1 border-t border-[var(--border)] px-2 pt-2 text-xs text-[var(--dim)]">
                   Version {VERSION}
                   {BUILD_DATE && ` · built ${BUILD_DATE}`}
