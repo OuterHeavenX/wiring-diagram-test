@@ -103,8 +103,113 @@ export function wireOrder(wires) {
   return out;
 }
 
+/**
+ * A coarse bucket grid over things that have an extent (wire segments, device
+ * boxes), so the search can ask "what is near here?" instead of walking the
+ * whole drawing for every step it considers.
+ *
+ * Anything outside a query's reach adds nothing to the cost and cannot block a
+ * step, so the answers are the same as looking at everything -- and because
+ * hits come back in the order the items were placed, the arithmetic is too.
+ */
+const BUCKET = 64;
+/** Most buckets along one side, so a sprawling drawing can't blow up memory. */
+const BUCKETS_MAX = 128;
+
+function bucketIndex(n, extentAt) {
+  const ext = new Float64Array(n * 4);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const e = extentAt(i);
+    ext[i * 4] = e[0];
+    ext[i * 4 + 1] = e[1];
+    ext[i * 4 + 2] = e[2];
+    ext[i * 4 + 3] = e[3];
+    if (e[0] < minX) minX = e[0];
+    if (e[1] < minY) minY = e[1];
+    if (e[2] > maxX) maxX = e[2];
+    if (e[3] > maxY) maxY = e[3];
+  }
+  // Buckets are a lane or so across, but grow if the drawing is spread out, so
+  // the grid stays a sensible size however far apart the devices are.
+  const size = n > 0 ? Math.max(BUCKET, (maxX - minX) / BUCKETS_MAX, (maxY - minY) / BUCKETS_MAX) : BUCKET;
+  const cols = n > 0 ? Math.max(1, Math.floor((maxX - minX) / size) + 1) : 1;
+  const rows = n > 0 ? Math.max(1, Math.floor((maxY - minY) / size) + 1) : 1;
+  const cells = new Array(cols * rows);
+  const cx = (x) => Math.min(cols - 1, Math.max(0, Math.floor((x - minX) / size)));
+  const cy = (y) => Math.min(rows - 1, Math.max(0, Math.floor((y - minY) / size)));
+  for (let i = 0; i < n; i++) {
+    const x0 = cx(ext[i * 4]);
+    const y0 = cy(ext[i * 4 + 1]);
+    const x1 = cx(ext[i * 4 + 2]);
+    const y1 = cy(ext[i * 4 + 3]);
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const k = y * cols + x;
+        (cells[k] ??= []).push(i);
+      }
+    }
+  }
+  // Scratch space, reused by every query: hits are gathered, de-duplicated by
+  // stamp, then insertion-sorted back into placement order. One buffer per
+  // index, so finish reading `hits` before asking the same index again.
+  const hits = new Int32Array(n);
+  const stamp = new Int32Array(n);
+  let round = 0;
+  return {
+    hits,
+    /** Fills `hits` with the items touching this rectangle; returns how many. */
+    near(x0, y0, x1, y1) {
+      if (n === 0) return 0;
+      round++;
+      let count = 0;
+      const ax = cx(x0);
+      const ay = cy(y0);
+      const bx = cx(x1);
+      const by = cy(y1);
+      for (let y = ay; y <= by; y++) {
+        for (let x = ax; x <= bx; x++) {
+          const list = cells[y * cols + x];
+          if (!list) continue;
+          for (let j = 0; j < list.length; j++) {
+            const i = list[j];
+            if (stamp[i] === round) continue;
+            stamp[i] = round;
+            if (ext[i * 4] > x1 || ext[i * 4 + 2] < x0 || ext[i * 4 + 1] > y1 || ext[i * 4 + 3] < y0) continue;
+            let k = count++;
+            while (k > 0 && hits[k - 1] > i) {
+              hits[k] = hits[k - 1];
+              k--;
+            }
+            hits[k] = i;
+          }
+        }
+      }
+      return count;
+    },
+  };
+}
+
+/** Index of the wire segments already placed, for crowdingCost. */
+function indexSegs(segs) {
+  const ix = bucketIndex(segs.length, (i) => {
+    const s = segs[i];
+    return [Math.min(s.p.x, s.q.x), Math.min(s.p.y, s.q.y), Math.max(s.p.x, s.q.x), Math.max(s.p.y, s.q.y)];
+  });
+  ix.segs = segs;
+  return ix;
+}
+
+/** Index of device boxes, for the blocked / hugging tests. */
+function indexBoxes(boxes) {
+  return bucketIndex(boxes.length, (i) => [boxes[i].left, boxes[i].top, boxes[i].right, boxes[i].bottom]);
+}
+
 /** Penalty for a new segment a-b given the wires already placed. */
-function crowdingCost(usage, a, b, net) {
+function crowdingCost(index, a, b, net) {
   let cost = 0;
   const horiz = Math.abs(a.y - b.y) < 0.001;
   const vert = Math.abs(a.x - b.x) < 0.001;
@@ -112,7 +217,14 @@ function crowdingCost(usage, a, b, net) {
   const lo = horiz ? Math.min(a.x, b.x) : Math.min(a.y, b.y);
   const hi = horiz ? Math.max(a.x, b.x) : Math.max(a.y, b.y);
   const at = horiz ? a.y : a.x;
-  for (const s of usage.segs) {
+  // Only segments within a lane's width of this step can cost anything: look
+  // at those instead of every segment on the drawing.
+  const segs = index.segs;
+  const count = horiz
+    ? index.near(Math.min(a.x, b.x) - LANE, a.y - LANE, Math.max(a.x, b.x) + LANE, a.y + LANE)
+    : index.near(a.x - LANE, Math.min(a.y, b.y) - LANE, a.x + LANE, Math.max(a.y, b.y) + LANE);
+  for (let h = 0; h < count; h++) {
+    const s = segs[index.hits[h]];
     if (net !== undefined && s.net === net) continue; // same connection: may share
     const sHoriz = Math.abs(s.p.y - s.q.y) < 0.001;
     const sVert = Math.abs(s.p.x - s.q.x) < 0.001;
@@ -155,8 +267,12 @@ function createHeap() {
       while (i > 0) {
         const p = (i - 1) >> 1;
         if (keys[p] <= keys[i]) break;
-        [keys[p], keys[i]] = [keys[i], keys[p]];
-        [vals[p], vals[i]] = [vals[i], vals[p]];
+        const tk = keys[p];
+        keys[p] = keys[i];
+        keys[i] = tk;
+        const tv = vals[p];
+        vals[p] = vals[i];
+        vals[i] = tv;
         i = p;
       }
     },
@@ -175,8 +291,12 @@ function createHeap() {
           if (l < keys.length && keys[l] < keys[m]) m = l;
           if (r < keys.length && keys[r] < keys[m]) m = r;
           if (m === i) break;
-          [keys[m], keys[i]] = [keys[i], keys[m]];
-          [vals[m], vals[i]] = [vals[i], vals[m]];
+          const tk = keys[m];
+          keys[m] = keys[i];
+          keys[i] = tk;
+          const tv = vals[m];
+          vals[m] = vals[i];
+          vals[i] = tv;
           i = m;
         }
       }
@@ -196,12 +316,17 @@ function gridRoute(start, goal, boxes, usage, net) {
     xs.add(b.left).add(b.right).add(b.left - LANE).add(b.right + LANE);
     ys.add(b.top).add(b.bottom).add(b.top - LANE).add(b.bottom + LANE);
   }
-  const area = {
-    left: Math.min(start.x, goal.x, ...boxes.map((b) => b.left)) - 140,
-    right: Math.max(start.x, goal.x, ...boxes.map((b) => b.right)) + 140,
-    top: Math.min(start.y, goal.y, ...boxes.map((b) => b.top)) - 140,
-    bottom: Math.max(start.y, goal.y, ...boxes.map((b) => b.bottom)) + 140,
-  };
+  let bl = Math.min(start.x, goal.x);
+  let br = Math.max(start.x, goal.x);
+  let bt = Math.min(start.y, goal.y);
+  let bb = Math.max(start.y, goal.y);
+  for (const b of boxes) {
+    if (b.left < bl) bl = b.left;
+    if (b.right > br) br = b.right;
+    if (b.top < bt) bt = b.top;
+    if (b.bottom > bb) bb = b.bottom;
+  }
+  const area = { left: bl - 140, right: br + 140, top: bt - 140, bottom: bb + 140 };
   const nearby = {
     segs: usage.segs.filter(
       (s) =>
@@ -211,6 +336,11 @@ function gridRoute(start, goal, boxes, usage, net) {
         Math.min(s.p.y, s.q.y) < area.bottom,
     ),
   };
+  // Wires of the same connection may share a path, so they never cost anything:
+  // leave them out of the index instead of looking at them and skipping them.
+  const others = net === undefined ? nearby.segs : nearby.segs.filter((s) => s.net !== net);
+  const segIndex = indexSegs(others);
+  const boxIndex = indexBoxes(boxes);
   // Lanes next to existing wires, so new wires can run beside them.
   for (const s of nearby.segs) {
     if (Math.abs(s.p.y - s.q.y) < 0.001) for (const k of [1, 2, 3]) ys.add(s.p.y - LANE * k).add(s.p.y + LANE * k);
@@ -238,7 +368,13 @@ function gridRoute(start, goal, boxes, usage, net) {
   const freeCache = new Uint8Array(W * H);
   const open = (ix, iy) => {
     const k = iy * W + ix;
-    if (!freeCache[k]) freeCache[k] = boxes.some((b) => insideBox({ x: X[ix], y: Y[iy] }, b, 0.5)) ? 2 : 1;
+    if (!freeCache[k]) {
+      const p = { x: X[ix], y: Y[iy] };
+      let inside = false;
+      const n = boxIndex.near(p.x, p.y, p.x, p.y);
+      for (let h = 0; h < n && !inside; h++) inside = insideBox(p, boxes[boxIndex.hits[h]], 0.5);
+      freeCache[k] = inside ? 2 : 1;
+    }
     return freeCache[k] === 1;
   };
   if (!open(sx, sy) || !open(gx, gy)) return null;
@@ -249,6 +385,47 @@ function gridRoute(start, goal, boxes, usage, net) {
   const prev = new Int32Array(N).fill(-1);
   const done = new Uint8Array(N);
   const id = (ix, iy, dir) => (iy * W + ix) * 3 + dir;
+  // What a single step between two neighbouring grid points costs. The same
+  // step is considered from both ends and from three arrival directions, and
+  // the answer is the same every time, so work it out once and keep it.
+  // The hugging and crowding parts are kept apart so they can be added in the
+  // same order as before, which keeps the routes identical to the last bit.
+  const stepState = [new Uint8Array(W * H), new Uint8Array(W * H)]; // 0 unknown, 1 known, 2 blocked
+  const stepParts = [new Float64Array(W * H * 2), new Float64Array(W * H * 2)];
+  const workOutStep = (ix, iy, nx, ny, ndir) => {
+    const which = ndir === 1 ? 0 : 1;
+    const slot = ndir === 1 ? iy * W + (nx < ix ? nx : ix) : (ny < iy ? ny : iy) * W + ix;
+    const state = stepState[which];
+    if (state[slot] !== 0) return slot;
+    const here = { x: X[ix], y: Y[iy] };
+    const there = { x: X[nx], y: Y[ny] };
+    // Steps always run along a grid line, so the length is one difference.
+    const step = ndir === 1 ? Math.abs(there.x - here.x) : Math.abs(there.y - here.y);
+    let hug = 0;
+    const bn = boxIndex.near(
+      Math.min(here.x, there.x) - 1,
+      Math.min(here.y, there.y) - 1,
+      Math.max(here.x, there.x) + 1,
+      Math.max(here.y, there.y) + 1,
+    );
+    for (let h = 0; h < bn; h++) {
+      const b = boxes[boxIndex.hits[h]];
+      if (segmentHitsBox(here, there, b)) {
+        state[slot] = 2;
+        return slot;
+      }
+      // Slight penalty for running right along a box edge.
+      if (ndir === 1 && (Math.abs(here.y - b.top) < 0.01 || Math.abs(here.y - b.bottom) < 0.01)) {
+        if (Math.max(Math.min(here.x, there.x), b.left) < Math.min(Math.max(here.x, there.x), b.right)) hug += step * 0.1;
+      } else if (ndir === 2 && (Math.abs(here.x - b.left) < 0.01 || Math.abs(here.x - b.right) < 0.01)) {
+        if (Math.max(Math.min(here.y, there.y), b.top) < Math.min(Math.max(here.y, there.y), b.bottom)) hug += step * 0.1;
+      }
+    }
+    stepParts[which][slot * 2] = hug;
+    stepParts[which][slot * 2 + 1] = crowdingCost(segIndex, here, there, net);
+    state[slot] = 1;
+    return slot;
+  };
   const heap = createHeap();
   const startId = id(sx, sy, 0);
   dist[startId] = 0;
@@ -267,33 +444,21 @@ function gridRoute(start, goal, boxes, usage, net) {
       found = cur;
       break;
     }
-    const here = { x: X[ix], y: Y[iy] };
-    for (const [nx, ny, ndir] of [
-      [ix - 1, iy, 1],
-      [ix + 1, iy, 1],
-      [ix, iy - 1, 2],
-      [ix, iy + 1, 2],
-    ]) {
+    for (let side = 0; side < 4; side++) {
+      const ndir = side < 2 ? 1 : 2;
+      const nx = side === 0 ? ix - 1 : side === 1 ? ix + 1 : ix;
+      const ny = side === 2 ? iy - 1 : side === 3 ? iy + 1 : iy;
       if (nx < 0 || ny < 0 || nx >= W || ny >= H || !open(nx, ny)) continue;
-      const there = { x: X[nx], y: Y[ny] };
-      const step = Math.hypot(there.x - here.x, there.y - here.y);
-      let blocked = false;
-      let hug = 0;
-      for (const b of boxes) {
-        if (segmentHitsBox(here, there, b)) {
-          blocked = true;
-          break;
-        }
-        // Slight penalty for running right along a box edge.
-        if (ndir === 1 && (Math.abs(here.y - b.top) < 0.01 || Math.abs(here.y - b.bottom) < 0.01)) {
-          if (Math.max(Math.min(here.x, there.x), b.left) < Math.min(Math.max(here.x, there.x), b.right)) hug += step * 0.1;
-        } else if (ndir === 2 && (Math.abs(here.x - b.left) < 0.01 || Math.abs(here.x - b.right) < 0.01)) {
-          if (Math.max(Math.min(here.y, there.y), b.top) < Math.min(Math.max(here.y, there.y), b.bottom)) hug += step * 0.1;
-        }
-      }
-      if (blocked) continue;
+      const which = ndir === 1 ? 0 : 1;
+      const slot = workOutStep(ix, iy, nx, ny, ndir);
+      if (stepState[which][slot] === 2) continue; // a device is in the way
+      const step = ndir === 1 ? Math.abs(X[nx] - X[ix]) : Math.abs(Y[ny] - Y[iy]);
       const bend = dir !== 0 && dir !== ndir ? BEND_COST : 0;
-      const cost = dist[cur] + step + bend + hug + crowdingCost(nearby, here, there, net);
+      // Added in this order on purpose: it matches what the search used to do.
+      let cost = dist[cur] + step;
+      cost += bend;
+      cost += stepParts[which][slot * 2];
+      cost += stepParts[which][slot * 2 + 1];
       const next = id(nx, ny, ndir);
       if (cost < dist[next]) {
         dist[next] = cost;
