@@ -87,6 +87,7 @@ const css = (await esbuild.transform(compiler.build([...candidates]), { loader: 
 
 // ---- HTML ----
 const html = readFileSync(join(src, "index.html"), "utf8")
+  .replace("__APP_BUILD__", () => `${pkg.version}+${commit}`) // checked by "Check for updates"
   .replace("/*__CSS__*/", () => css)
   .replace("/*__JS__*/", () => jsCode);
 writeFileSync(join(root, "index.html"), html);

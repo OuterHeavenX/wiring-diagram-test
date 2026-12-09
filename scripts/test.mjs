@@ -7,6 +7,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const entry = `
   export * from "./src/lib/router.js";
   export * from "./src/lib/diagram.js";
+  export { nearestOnPolyline } from "./src/lib/geometry.js";
   export { pngScale, fileName, parseDiagramFile } from "./src/lib/exporters.js";
   export { obstacleBoxes, segmentHitsBox } from "./src/lib/geometry.js";
   export { DEVICES, DEVICE_BY_TYPE } from "./src/devices/library.jsx";
@@ -105,9 +106,49 @@ check(lib.layoutKey(sample) === lib.layoutKey({ ...sample, wires: sample.wires.m
 // New wires take the color of a wire already on the terminal.
 {
   const ws = [{ uid: "1", from: { deviceUid: "a", terminalId: "r" }, to: { deviceUid: "b", terminalId: "24v" }, color: "#d92b2b" }];
-  check(lib.colorAtTerminal(ws, { deviceUid: "b", terminalId: "24v" }) === "#d92b2b", "terminal with a wire gives its color");
-  check(lib.colorAtTerminal(ws, { deviceUid: "b", terminalId: "c" }) === null, "empty terminal gives no color");
-  check(lib.colorAtTerminal(ws, { x: 0, y: 0 }) === null, "free end gives no color");
+  check(lib.colorAtEnd(ws, { deviceUid: "b", terminalId: "24v" }) === "#d92b2b", "terminal with a wire gives its color");
+  check(lib.colorAtEnd(ws, { deviceUid: "b", terminalId: "c" }) === null, "empty terminal gives no color");
+  check(lib.colorAtEnd(ws, { x: 0, y: 0 }) === null, "free end gives no color");
+}
+
+// Wires sharing a terminal share a path instead of jogging around each other.
+// Layout from a real diagram: three wires each on the Z8/24's C and R.
+{
+  const real = {"devices": [{"uid": "z", "type": "zone-controller", "x": 1699, "y": 448, "label": "Z8/24", "rotation": 0, "scale": 1}, {"uid": "p", "type": "pelican-pearl", "x": 784, "y": 1345, "label": "Pearl Economizer Controller", "rotation": 0, "scale": 0.9}, {"uid": "t", "type": "pelican-ta1", "x": 2374, "y": 1162, "label": "TA1 Sensor", "rotation": 0, "scale": 1.6}, {"uid": "d", "type": "duct-temp", "x": 1260, "y": 1036, "label": "Duct Temp", "rotation": 0, "scale": 1.8}, {"uid": "x", "type": "transformer", "x": 1277, "y": 1561, "label": "24V XFMR", "rotation": 0, "scale": 1.8}, {"uid": "r", "type": "relay", "x": 2063, "y": 1779, "label": "Relay", "rotation": 0, "scale": 1.7}, {"uid": "g", "type": "ground", "x": 786, "y": 1919, "label": "GND", "rotation": 0, "scale": 1.5}], "wires": [{"uid": "1", "from": {"deviceUid": "x", "terminalId": "r"}, "to": {"deviceUid": "z", "terminalId": "r"}, "color": "#d92b2b", "style": "solid", "route": "elbow", "label": ""}, {"uid": "2", "from": {"deviceUid": "x", "terminalId": "c"}, "to": {"deviceUid": "z", "terminalId": "c"}, "color": "#22262b", "style": "solid", "route": "elbow", "label": ""}, {"uid": "3", "from": {"deviceUid": "z", "terminalId": "r"}, "to": {"deviceUid": "p", "terminalId": "r-upper"}, "color": "#d92b2b", "style": "solid", "route": "elbow", "label": ""}, {"uid": "4", "from": {"deviceUid": "z", "terminalId": "c"}, "to": {"deviceUid": "p", "terminalId": "c-upper"}, "color": "#22262b", "style": "solid", "route": "elbow", "label": ""}, {"uid": "5", "from": {"deviceUid": "z", "terminalId": "g"}, "to": {"deviceUid": "r", "terminalId": "24v"}, "color": "#1e9e4a", "style": "solid", "route": "elbow", "label": ""}, {"uid": "6", "from": {"deviceUid": "x", "terminalId": "c"}, "to": {"deviceUid": "r", "terminalId": "coil-c"}, "color": "#22262b", "style": "solid", "route": "elbow", "label": ""}, {"uid": "7", "from": {"deviceUid": "x", "terminalId": "c"}, "to": {"deviceUid": "g", "terminalId": "g"}, "color": "#22262b", "style": "solid", "route": "elbow", "label": ""}, {"uid": "8", "from": {"deviceUid": "z", "terminalId": "r"}, "to": {"deviceUid": "t", "terminalId": "r"}, "color": "#d92b2b", "style": "solid", "route": "elbow", "label": ""}, {"uid": "9", "from": {"deviceUid": "z", "terminalId": "c"}, "to": {"deviceUid": "t", "terminalId": "c"}, "color": "#22262b", "style": "solid", "route": "elbow", "label": ""}, {"uid": "10", "from": {"deviceUid": "z", "terminalId": "d"}, "to": {"deviceUid": "t", "terminalId": "d"}, "color": "#1e9e4a", "style": "solid", "route": "elbow", "label": ""}, {"uid": "11", "from": {"deviceUid": "d", "terminalId": "plus"}, "to": {"deviceUid": "t", "terminalId": "t"}, "color": "#1e9e4a", "style": "solid", "route": "elbow", "label": ""}, {"uid": "12", "from": {"deviceUid": "d", "terminalId": "minus"}, "to": {"deviceUid": "t", "terminalId": "t2"}, "color": "#1e9e4a", "style": "solid", "route": "elbow", "label": ""}]};
+  const { routes } = lib.routeAll(real);
+  // The old tangle was small sideways jogs (8-16 units) where a wire dodged
+  // another wire on the same terminal. No middle leg should be that short.
+  const bad = [];
+  for (const w of real.wires) {
+    const pts = routes.get(w.uid).points;
+    for (let i = 2; i < pts.length - 1; i++) if (Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y) < 24) bad.push(w.uid);
+  }
+  check(bad.length === 0, `no little jogs between wires on a shared terminal ${bad.join(",")}`);
+  const dots = lib.junctionPoints(real.wires, routes);
+  check(dots.length > 0, `junction dots where shared wires split (${dots.length})`);
+}
+
+// Tying a wire onto another wire.
+{
+  const devs = [
+    { uid: "a", type: "transformer", x: 0, y: 0, label: "", rotation: 0, scale: 1 },
+    { uid: "b", type: "relay", x: 500, y: 0, label: "", rotation: 0, scale: 1 },
+    { uid: "c", type: "relay", x: 500, y: 400, label: "", rotation: 0, scale: 1 },
+  ];
+  const host = { uid: "h", from: { deviceUid: "a", terminalId: "r" }, to: { deviceUid: "b", terminalId: "24v" }, color: "#d92b2b", style: "solid", route: "elbow", label: "" };
+  // Listed before its host on purpose: routing must still do the host first.
+  const tied = { uid: "t", from: { deviceUid: "c", terminalId: "24v" }, to: { wireUid: "h", x: 200, y: 60 }, color: "#d92b2b", style: "solid", route: "elbow", label: "" };
+  const d = lib.normalizeDoc({ devices: devs, wires: [tied, host] });
+  check(d.wires[0].to.wireUid === "h", "tied ends survive saving and loading");
+  const { routes } = lib.routeAll(d);
+  const hostPts = routes.get("h").points;
+  const end = routes.get("t").b;
+  const on = lib.nearestOnPolyline(hostPts, end);
+  check(routes.has("t") && Math.hypot(on.x - end.x, on.y - end.y) < 0.01, "tied wire ends on its host wire");
+  check(lib.junctionPoints(d.wires, routes).some((j) => Math.hypot(j.x - end.x, j.y - end.y) < 0.01), "tie point gets a junction dot");
+  check(lib.colorAtEnd(d.wires, { wireUid: "h", x: 0, y: 0 }) === "#d92b2b", "tying onto a wire takes its color");
+  const loose = lib.detachLooseTies([tied]);
+  check(!("wireUid" in loose[0].to) && loose[0].to.x === 200, "deleting the host leaves the tied wire with a free end");
 }
 
 // Exports.

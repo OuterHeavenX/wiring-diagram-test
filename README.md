@@ -6,9 +6,11 @@ A wiring-diagram drawing app for HVAC work. Draw diagrams with pre-drawn devices
 
 Open `index.html` in a browser, or turn on GitHub Pages for this repo (Settings → Pages → Deploy from branch → `main`, root).
 
+- **Wiring:** tap a terminal, then tap another terminal to connect them. Tap a wire instead to tie onto it; a dot marks the tie. A new wire takes the color of the wire it ties onto, or of a wire already on the terminal you land on.
 - **Saving:** diagrams save automatically in the browser you're using.
 - **Backups:** ⋯ menu → **Back up all diagrams** downloads every diagram as one `.wiring.json` file. **Import diagram file…** brings a file back, or moves diagrams to another phone or computer. **Export diagram file** saves just the open diagram.
 - **iPhone tip:** in Safari, tap Share → **Add to Home Screen**. The app then opens full screen and works with no signal. Safari also keeps its saved diagrams, whereas a website you haven't visited in 7 days gets its storage cleared.
+- **Updates:** ⋯ menu → **Check for updates** compares your copy with the live site. If there's a newer version, tap it again to install; the open diagram is saved first.
 - **Pictures:** ⋯ menu → **Export as SVG** or **PNG**.
 
 ## Changing the app

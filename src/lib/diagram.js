@@ -5,7 +5,9 @@
 //     devices: [{ uid, type, x, y, label, rotation, scale }],
 //     wires:   [{ uid, from, to, color, style, route, label }]
 //   }
-// A wire end is either { deviceUid, terminalId } or a free point { x, y }.
+// A wire end is { deviceUid, terminalId } (a terminal), { wireUid, x, y }
+// (tied onto another wire, at the point on it nearest x,y) or a free point
+// { x, y }.
 // style is "solid" | "dashed"; route is "elbow" | "straight" | "curve".
 
 export const EMPTY_DOC = Object.freeze({ devices: [], wires: [] });
@@ -49,8 +51,27 @@ function cleanEnd(end) {
   if (!isObj(end)) return null;
   if (typeof end.deviceUid === "string" && typeof end.terminalId === "string")
     return { deviceUid: end.deviceUid, terminalId: end.terminalId };
-  if (typeof end.x === "number" && typeof end.y === "number") return { x: end.x, y: end.y };
+  if (typeof end.x === "number" && typeof end.y === "number")
+    return typeof end.wireUid === "string" ? { wireUid: end.wireUid, x: end.x, y: end.y } : { x: end.x, y: end.y };
   return null;
+}
+
+/**
+ * Wire ends tied onto a wire that no longer exists become free points where
+ * they were, so deleting a wire never deletes the wires tied to it.
+ */
+export function detachLooseTies(wires) {
+  const have = new Set(wires.map((w) => w.uid));
+  const fix = (end, self) => ("wireUid" in end && (!have.has(end.wireUid) || end.wireUid === self) ? { x: end.x, y: end.y } : end);
+  let changed = false;
+  const out = wires.map((w) => {
+    const from = fix(w.from, w.uid);
+    const to = fix(w.to, w.uid);
+    if (from === w.from && to === w.to) return w;
+    changed = true;
+    return { ...w, from, to };
+  });
+  return changed ? out : wires;
 }
 
 /**
@@ -106,15 +127,18 @@ export function normalizeDoc(input) {
       label: typeof w.label === "string" ? w.label : "",
     });
   }
-  return { devices, wires };
+  return { devices, wires: detachLooseTies(wires) };
 }
 
 /**
- * Color of a wire already connected to this terminal (the most recent one),
- * or null. Free ends never match.
+ * Color a new wire should take at this end: the wire it is tied onto, or the
+ * most recent wire already on that terminal. Null for a free end or an empty
+ * terminal.
  */
-export function colorAtTerminal(wires, end) {
-  if (!end || !("deviceUid" in end)) return null;
+export function colorAtEnd(wires, end) {
+  if (!end) return null;
+  if ("wireUid" in end) return wires.find((w) => w.uid === end.wireUid)?.color ?? null;
+  if (!("deviceUid" in end)) return null;
   for (let i = wires.length - 1; i >= 0; i--) {
     const w = wires[i];
     for (const e of [w.from, w.to]) {
