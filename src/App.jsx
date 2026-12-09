@@ -12,6 +12,7 @@ import { historyReducer, initialHistory } from "./lib/history.js";
 import { routeWire } from "./lib/router.js";
 import { useWireRoutes } from "./lib/routing.js";
 import * as store from "./lib/storage.js";
+import { BUILD_COMMIT, BUILD_DATE, VERSION } from "./version.js";
 
 const MIN_ZOOM = 0.2;
 const MAX_ZOOM = 3;
@@ -748,6 +749,11 @@ export default function App() {
                   }}
                 />
                 <MenuItem label={confirmDelete ? "Tap again to delete this diagram" : "Delete this diagram"} danger={confirmDelete} onClick={deleteCurrent} />
+                <p className="mono mt-1 border-t border-[var(--border)] px-2 pt-2 text-xs text-[var(--dim)]">
+                  Version {VERSION}
+                  {BUILD_DATE && ` · built ${BUILD_DATE}`}
+                  {BUILD_COMMIT && ` · ${BUILD_COMMIT}`}
+                </p>
               </div>
             ) : (
               <div className="flex max-h-[60dvh] flex-col overflow-y-auto">
@@ -856,6 +862,12 @@ export default function App() {
               })}
             </g>
           </svg>
+
+          {!wiringFrom && (
+            <span className="mono pointer-events-none absolute top-1.5 left-2 z-10 text-[11px] text-[#5b7186] select-none" aria-label={`Version ${VERSION}`}>
+              v{VERSION}
+            </span>
+          )}
 
           {wiringFrom && (
             <div className="absolute top-3 left-1/2 z-20 flex w-[min(94%,520px)] -translate-x-1/2 items-center gap-2 rounded-xl bg-[var(--surface)] px-3 py-2 text-sm shadow-xl">

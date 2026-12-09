@@ -33,6 +33,8 @@ scripts/build.mjs         builds index.html + sw.js
 scripts/test.mjs          quick checks
 ```
 
+The version number shown in the app (canvas corner and bottom of the ⋯ menu) comes from `version` in `package.json`. Bump it when you ship a change.
+
 To build on your own computer, run `npm install` once, then `npm run build` and `npm test`.
 
 When you push changes to `src/` on GitHub, the **Build** action rebuilds `index.html` for you.
