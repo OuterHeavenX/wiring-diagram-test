@@ -1,0 +1,1010 @@
+// The editor: header/menu, canvas, selection panels and palette.
+
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { BelowLabel, DeviceView, WireStubs, WireView } from "./components/CanvasItems.jsx";
+import { Palette } from "./components/Palette.jsx";
+import { IconButton, MenuItem, Segmented } from "./components/ui.jsx";
+import { DEVICE_BY_TYPE } from "./devices/library.jsx";
+import { EMPTY_DOC, WIRE_COLORS, uid } from "./lib/diagram.js";
+import { diagramFile, download, fileName, parseDiagramFile, svgMarkup, svgToPng } from "./lib/exporters.js";
+import { pushOutOfDevices, terminalPoint } from "./lib/geometry.js";
+import { historyReducer, initialHistory } from "./lib/history.js";
+import { routeWire } from "./lib/router.js";
+import { useWireRoutes } from "./lib/routing.js";
+import * as store from "./lib/storage.js";
+
+const MIN_ZOOM = 0.2;
+const MAX_ZOOM = 3;
+const SAVE_DELAY_MS = 700;
+const clampZoom = (k) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, k));
+const touches = (wire, deviceUid) =>
+  ("deviceUid" in wire.from && wire.from.deviceUid === deviceUid) || ("deviceUid" in wire.to && wire.to.deviceUid === deviceUid);
+
+// Spots around the screen center where new devices land, so they don't stack.
+const DROP_SPOTS = [
+  [0, 0],
+  [100, 90],
+  [-100, 90],
+  [100, -90],
+  [-100, -90],
+  [0, 180],
+  [0, -180],
+  [165, 0],
+  [-165, 0],
+];
+
+export default function App() {
+  // ---------- state ----------
+  const [boot] = useState(() => store.loadLibrary());
+  const [diagrams, setDiagrams] = useState(() => store.sortedDiagrams(boot.library));
+  const [currentId, setCurrentId] = useState(null);
+  const [name, setName] = useState("Untitled Diagram");
+  const [hist, dispatch] = useReducer(historyReducer, EMPTY_DOC, initialHistory);
+  const doc = hist.doc;
+  const [selection, setSelection] = useState(null); // { kind: "device"|"wire", uid }
+  const [wiringFrom, setWiringFrom] = useState(null); // { deviceUid, terminalId }
+  const [pointer, setPointer] = useState(null); // world point while wiring
+  const [wireStyle, setWireStyle] = useState({ color: "#d92b2b", style: "solid", route: "elbow" });
+  const [snap, setSnap] = useState(true);
+  const [grid, setGrid] = useState(true);
+  const [paletteOpen, setPaletteOpen] = useState(true);
+  const [menu, setMenu] = useState("none"); // "none" | "menu" | "open"
+  const [saveStatus, setSaveStatus] = useState("saved"); // "saved" | "saving" | "error"
+  const [notice, setNotice] = useState(boot.warning ? { kind: "error", text: boot.warning } : null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [view, setView] = useState({ x: 30, y: 30, k: 1 });
+  const [size, setSize] = useState({ w: 800, h: 600 });
+  const [sized, setSized] = useState(false);
+  const [dragging, setDragging] = useState(null); // uid of the device being dragged
+
+  const svgRef = useRef(null);
+  const sectionRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const fitPending = useRef(false);
+  const lastSaved = useRef({ id: null, name: "", doc: null, updatedAt: "" });
+  const pointers = useRef(new Map());
+  const gesture = useRef(null); // pan or device drag in progress
+  const labelBefore = useRef(null);
+  const latest = useRef({});
+  latest.current = { doc, name, currentId, view, wiringFrom, snap };
+
+  const showError = useCallback((err) => setNotice({ kind: "error", text: err instanceof Error ? err.message : String(err) }), []);
+  const refreshList = useCallback((lib) => setDiagrams(store.sortedDiagrams(lib ?? store.readLibrary())), []);
+
+  // ---------- open / save ----------
+  const openDiagram = useCallback((d) => {
+    setCurrentId(d.id);
+    setName(d.name);
+    dispatch({ type: "load", doc: d.doc });
+    setSelection(null);
+    setWiringFrom(null);
+    setPointer(null);
+    setMenu("none");
+    setConfirmDelete(false);
+    setConfirmClear(false);
+    fitPending.current = true;
+    lastSaved.current = { id: d.id, name: d.name, doc: d.doc, updatedAt: d.updatedAt };
+    setSaveStatus("saved");
+  }, []);
+
+  /** Saves now if anything changed. Returns false if saving failed. */
+  const saveNow = useCallback(() => {
+    const { doc, name, currentId } = latest.current;
+    if (currentId == null) return true;
+    const cleaned = store.cleanName(name);
+    const ls = lastSaved.current;
+    if (ls.id === currentId && ls.doc === doc && ls.name === cleaned) return true;
+    try {
+      setSaveStatus("saving");
+      const { library, diagram } = store.saveDiagram(currentId, cleaned, doc);
+      lastSaved.current = { id: currentId, name: cleaned, doc, updatedAt: diagram.updatedAt };
+      setSaveStatus("saved");
+      setNotice((n) => (n?.kind === "error" && n.fromSave ? null : n));
+      refreshList(library);
+      return true;
+    } catch (err) {
+      setSaveStatus("error");
+      setNotice({ kind: "error", text: err.message, fromSave: true });
+      return false;
+    }
+  }, [refreshList]);
+
+  // First load: open the most recent diagram.
+  useEffect(() => {
+    const first = store.sortedDiagrams(boot.library)[0];
+    if (first) openDiagram(first);
+    store.requestPersistentStorage();
+  }, [boot, openDiagram]);
+
+  // Autosave shortly after changes stop.
+  useEffect(() => {
+    if (currentId == null) return;
+    const ls = lastSaved.current;
+    if (ls.id === currentId && ls.doc === doc && ls.name === store.cleanName(name)) return;
+    const t = setTimeout(saveNow, SAVE_DELAY_MS);
+    return () => clearTimeout(t);
+  }, [currentId, name, doc, saveNow]);
+
+  // Save right away when the app is hidden or closed.
+  useEffect(() => {
+    const flush = () => document.visibilityState === "hidden" && saveNow();
+    document.addEventListener("visibilitychange", flush);
+    window.addEventListener("pagehide", saveNow);
+    return () => {
+      document.removeEventListener("visibilitychange", flush);
+      window.removeEventListener("pagehide", saveNow);
+    };
+  }, [saveNow]);
+
+  // Another tab changed the saved diagrams.
+  useEffect(() => {
+    const onStorage = (e) => {
+      if (e.key !== store.LIBRARY_KEY) return;
+      let lib;
+      try {
+        lib = store.readLibrary();
+      } catch {
+        return;
+      }
+      refreshList(lib);
+      const { currentId, doc, name } = latest.current;
+      const mine = lib.diagrams.find((d) => d.id === currentId);
+      const ls = lastSaved.current;
+      if (!mine) {
+        setNotice({ kind: "error", text: "This diagram was deleted in another tab. Use Export to keep a copy." });
+        return;
+      }
+      if (mine.updatedAt === ls.updatedAt) return;
+      const unsaved = doc !== ls.doc || store.cleanName(name) !== ls.name;
+      if (unsaved) {
+        setNotice({ kind: "info", text: "This diagram was also changed in another tab. Your version here will be saved over it." });
+      } else {
+        setName(mine.name);
+        dispatch({ type: "load", doc: mine.doc });
+        lastSaved.current = { id: mine.id, name: mine.name, doc: mine.doc, updatedAt: mine.updatedAt };
+        setNotice({ kind: "info", text: "Updated with changes made in another tab." });
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [refreshList]);
+
+  // ---------- canvas size, wheel zoom ----------
+  useEffect(() => {
+    const el = sectionRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      const r = el.getBoundingClientRect();
+      setSize({ w: r.width, h: r.height });
+      setSized(true);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const onWheel = (e) => {
+      e.preventDefault();
+      // Trackpad pinch arrives as ctrl+wheel; mouse wheels scroll in big
+      // vertical steps. Everything else (two-finger trackpad scroll) pans.
+      const zoom = e.ctrlKey || e.metaKey || (e.deltaX === 0 && (e.deltaMode !== 0 || Math.abs(e.deltaY) >= 50));
+      if (!zoom) {
+        setView((v) => ({ ...v, x: v.x - e.deltaX, y: v.y - e.deltaY }));
+        return;
+      }
+      const r = svg.getBoundingClientRect();
+      const px = e.clientX - r.left;
+      const py = e.clientY - r.top;
+      const speed = e.ctrlKey ? 0.01 : 0.0015;
+      setView((v) => {
+        const k = clampZoom(v.k * Math.exp(-e.deltaY * speed));
+        const wx = (px - v.x) / v.k;
+        const wy = (py - v.y) / v.k;
+        return { k, x: px - wx * k, y: py - wy * k };
+      });
+    };
+    svg.addEventListener("wheel", onWheel, { passive: false });
+    return () => svg.removeEventListener("wheel", onWheel);
+  }, []);
+
+  // ---------- routing ----------
+  // Paused while a device is dragged; wires on it get quick paths meanwhile.
+  const { routes, usage, ready: routesReady, whenReady } = useWireRoutes(doc, dragging != null);
+
+  const preview = useMemo(() => {
+    if (!wiringFrom || !pointer) return null;
+    const end = pushOutOfDevices(pointer, doc.devices);
+    return routeWire(wiringFrom, { x: end.x, y: end.y }, doc.devices, wireStyle.route, usage);
+  }, [wiringFrom, pointer, doc.devices, wireStyle.route, usage]);
+
+  const endPoint = useCallback(
+    (end) => {
+      if (!("deviceUid" in end)) return { x: end.x, y: end.y };
+      const d = doc.devices.find((x) => x.uid === end.deviceUid);
+      const def = d && DEVICE_BY_TYPE.get(d.type);
+      return d && def ? terminalPoint(d, def, end.terminalId) : null;
+    },
+    [doc.devices],
+  );
+
+  /** Area covered by the drawing (for Fit and export). */
+  const bounds = useMemo(() => {
+    let left = Infinity;
+    let top = Infinity;
+    let right = -Infinity;
+    let bottom = -Infinity;
+    for (const d of doc.devices) {
+      const def = DEVICE_BY_TYPE.get(d.type);
+      if (!def) continue;
+      const r = (Math.max(def.w, def.h) / 2) * d.scale + 24;
+      left = Math.min(left, d.x - r);
+      right = Math.max(right, d.x + r);
+      top = Math.min(top, d.y - r);
+      bottom = Math.max(bottom, d.y + r);
+    }
+    for (const w of doc.wires) {
+      const r = routes.get(w.uid);
+      const pts = r ? r.points : [endPoint(w.from), endPoint(w.to)].filter(Boolean);
+      for (const p of pts) {
+        left = Math.min(left, p.x - 10);
+        right = Math.max(right, p.x + 10);
+        top = Math.min(top, p.y - 10);
+        bottom = Math.max(bottom, p.y + 10);
+      }
+    }
+    if (!Number.isFinite(left)) return { x: 0, y: 0, w: 800, h: 600 };
+    const pad = 36;
+    return { x: left - pad, y: top - pad, w: right - left + pad * 2, h: bottom - top + pad * 2 };
+  }, [doc, routes, endPoint]);
+  latest.current.bounds = bounds;
+
+  const fitView = useCallback(
+    (w = size.w, h = size.h) => {
+      if (doc.devices.length === 0) {
+        setView({ x: 30, y: 30, k: 1 });
+        return;
+      }
+      const k = Math.min(2, Math.max(MIN_ZOOM, Math.min(w / bounds.w, h / bounds.h)));
+      setView({ k, x: (w - bounds.w * k) / 2 - bounds.x * k, y: (h - bounds.h * k) / 2 - bounds.y * k });
+    },
+    [bounds, size, doc.devices.length],
+  );
+
+  // Fit the drawing to the screen when a diagram is opened.
+  useEffect(() => {
+    if (!fitPending.current || !sized || !routesReady || doc.devices.length === 0) return;
+    const r = sectionRef.current?.getBoundingClientRect();
+    if (!r || r.width === 0 || r.height === 0) return;
+    fitPending.current = false;
+    fitView(r.width, r.height);
+  }, [sized, size, doc, fitView, routesReady]);
+
+  const zoomBy = (factor) =>
+    setView((v) => {
+      const k = clampZoom(v.k * factor);
+      const cx = size.w / 2;
+      const cy = size.h / 2;
+      const wx = (cx - v.x) / v.k;
+      const wy = (cy - v.y) / v.k;
+      return { k, x: cx - wx * k, y: cy - wy * k };
+    });
+
+  // ---------- editing ----------
+  const commit = useCallback((next) => dispatch({ type: "commit", doc: next }), []);
+  const snapTo = (v) => (snap ? Math.round(v / 10) * 10 : v);
+  const toWorld = (clientX, clientY) => {
+    const r = svgRef.current?.getBoundingClientRect();
+    if (!r) return { x: 0, y: 0 };
+    return { x: (clientX - r.left - view.x) / view.k, y: (clientY - r.top - view.y) / view.k };
+  };
+
+  const undo = useCallback(() => {
+    dispatch({ type: "undo" });
+    setSelection(null);
+    setWiringFrom(null);
+  }, []);
+  const redo = useCallback(() => {
+    dispatch({ type: "redo" });
+    setSelection(null);
+    setWiringFrom(null);
+  }, []);
+
+  const deleteSelection = useCallback(() => {
+    const sel = selection;
+    if (!sel) return;
+    const d = latest.current.doc;
+    if (sel.kind === "device")
+      commit({ devices: d.devices.filter((x) => x.uid !== sel.uid), wires: d.wires.filter((w) => !touches(w, sel.uid)) });
+    else commit({ ...d, wires: d.wires.filter((w) => w.uid !== sel.uid) });
+    setSelection(null);
+  }, [selection, commit]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      const t = e.target;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        redo();
+      } else if (e.key === "Delete" || e.key === "Backspace") deleteSelection();
+      else if (e.key === "Escape") {
+        setWiringFrom(null);
+        setSelection(null);
+        setMenu("none");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [undo, redo, deleteSelection]);
+
+  const addDevice = useCallback(
+    (def) => {
+      const { doc, view, snap } = latest.current;
+      const s = (v) => (snap ? Math.round(v / 10) * 10 : v);
+      const cx = (size.w / 2 - view.x) / view.k;
+      const cy = (size.h / 2 - view.y) / view.k;
+      const [ox, oy] = DROP_SPOTS[doc.devices.length % DROP_SPOTS.length];
+      const ring = Math.floor(doc.devices.length / DROP_SPOTS.length) * 40;
+      // Shrink big devices so they fit on screen at the current zoom.
+      const fit = Math.min(1, (size.w * 0.94) / (def.w * view.k), (size.h * 0.94) / (def.h * view.k));
+      const device = {
+        uid: uid(),
+        type: def.type,
+        x: s(cx + ox + ring),
+        y: s(cy + oy + ring),
+        label: def.defaultLabel,
+        rotation: 0,
+        scale: Math.max(0.5, +fit.toFixed(2)),
+      };
+      commit({ ...doc, devices: [...doc.devices, device] });
+      setSelection({ kind: "device", uid: device.uid });
+      if (window.matchMedia("(max-width: 767px)").matches) setPaletteOpen(false);
+    },
+    [size, commit],
+  );
+
+  const finishWire = (to) => {
+    if (!wiringFrom) return;
+    const wire = {
+      uid: uid(),
+      from: { deviceUid: wiringFrom.deviceUid, terminalId: wiringFrom.terminalId },
+      to,
+      color: wireStyle.color,
+      style: wireStyle.style,
+      route: wireStyle.route,
+      label: "",
+    };
+    commit({ ...doc, wires: [...doc.wires, wire] });
+    setWiringFrom(null);
+    setPointer(null);
+    setSelection({ kind: "wire", uid: wire.uid });
+  };
+
+  const updateDevice = (deviceUid, patch, record = true) => {
+    const next = { ...doc, devices: doc.devices.map((d) => (d.uid === deviceUid ? { ...d, ...patch } : d)) };
+    dispatch(record ? { type: "commit", doc: next } : { type: "set", doc: next });
+  };
+  const updateWire = (wireUid, patch, record = true) => {
+    const next = { ...doc, wires: doc.wires.map((w) => (w.uid === wireUid ? { ...w, ...patch } : w)) };
+    dispatch(record ? { type: "commit", doc: next } : { type: "set", doc: next });
+    setWireStyle((s) => ({ color: patch.color ?? s.color, style: patch.style ?? s.style, route: patch.route ?? s.route }));
+  };
+  // Typing in a label is one undo step, recorded when the field loses focus.
+  const labelFocus = () => {
+    labelBefore.current = doc;
+  };
+  const labelBlur = () => {
+    if (labelBefore.current) dispatch({ type: "checkpoint", before: labelBefore.current });
+    labelBefore.current = null;
+  };
+
+  // ---------- pointer handling ----------
+  /** Ends a device drag, adding one undo step if it moved. */
+  const endDrag = () => {
+    const g = gesture.current;
+    if (g?.kind === "device" && g.moved) dispatch({ type: "checkpoint", before: g.before });
+    setDragging(null);
+  };
+
+  // Capture phase, so fingers that land on devices are counted for pinch too.
+  const onPointerDownCapture = (e) => {
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.current.size === 2) {
+      endDrag();
+      gesture.current = null;
+    }
+  };
+
+  const onPointerMove = (e) => {
+    const before = pointers.current.get(e.pointerId);
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.current.size === 2 && before) {
+      // Pinch zoom around the midpoint of the two fingers.
+      const [p1, p2] = [...pointers.current.values()];
+      const other = p1.x === e.clientX && p1.y === e.clientY ? p2 : p1;
+      const was = Math.hypot(before.x - other.x, before.y - other.y);
+      const now = Math.hypot(e.clientX - other.x, e.clientY - other.y);
+      const r = svgRef.current?.getBoundingClientRect();
+      if (!r || was === 0) return;
+      const mx = (e.clientX + other.x) / 2 - r.left;
+      const my = (e.clientY + other.y) / 2 - r.top;
+      const pmx = (before.x + other.x) / 2 - r.left;
+      const pmy = (before.y + other.y) / 2 - r.top;
+      setView((v) => {
+        const k = clampZoom(v.k * (now / was));
+        const wx = (pmx - v.x) / v.k;
+        const wy = (pmy - v.y) / v.k;
+        return { k, x: mx - wx * k, y: my - wy * k };
+      });
+      return;
+    }
+    const world = toWorld(e.clientX, e.clientY);
+    if (wiringFrom) setPointer(world);
+    const g = gesture.current;
+    if (!g) return;
+    if (g.kind === "pan") {
+      const dx = e.clientX - g.startX;
+      const dy = e.clientY - g.startY;
+      if (Math.abs(dx) + Math.abs(dy) > 4) g.moved = true;
+      setView((v) => ({ ...v, x: g.viewX + dx, y: g.viewY + dy }));
+    } else if (g.kind === "device") {
+      const x = snapTo(world.x - g.dx);
+      const y = snapTo(world.y - g.dy);
+      if (!g.moved) {
+        g.moved = true;
+        setDragging(g.uid);
+      }
+      dispatch({ type: "set", update: (d) => ({ ...d, devices: d.devices.map((v) => (v.uid === g.uid ? { ...v, x, y } : v)) }) });
+    }
+  };
+
+  const onPointerUp = (e) => {
+    pointers.current.delete(e.pointerId);
+    const g = gesture.current;
+    if (g?.kind === "device") endDrag();
+    if (g?.kind === "pan" && !g.moved) setSelection(null);
+    gesture.current = null;
+  };
+
+  const onBackgroundDown = (e) => {
+    if (pointers.current.size >= 2) return; // second finger of a pinch
+    if (wiringFrom) {
+      const p = toWorld(e.clientX, e.clientY);
+      finishWire({ x: snapTo(p.x), y: snapTo(p.y) });
+      return;
+    }
+    gesture.current = { kind: "pan", startX: e.clientX, startY: e.clientY, viewX: view.x, viewY: view.y, moved: false };
+    svgRef.current?.setPointerCapture?.(e.pointerId);
+  };
+
+  // Handlers for memoized children go through a ref so their identity never changes.
+  const handlers = useRef({});
+  handlers.current.deviceDown = (e, device) => {
+    e.stopPropagation();
+    if (pointers.current.size >= 2) return; // second finger of a pinch
+    if (wiringFrom) {
+      // Tapping a device body while wiring lands on its nearest terminal.
+      const def = DEVICE_BY_TYPE.get(device.type);
+      if (!def || def.terminals.length === 0) return;
+      const p = toWorld(e.clientX, e.clientY);
+      let best = null;
+      let bestDist = Infinity;
+      for (const t of def.terminals) {
+        if (device.uid === wiringFrom.deviceUid && t.id === wiringFrom.terminalId) continue;
+        const tp = terminalPoint(device, def, t.id);
+        const dist = tp ? Math.hypot(tp.x - p.x, tp.y - p.y) : Infinity;
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = t.id;
+        }
+      }
+      if (best) finishWire({ deviceUid: device.uid, terminalId: best });
+      return;
+    }
+    setSelection({ kind: "device", uid: device.uid });
+    const p = toWorld(e.clientX, e.clientY);
+    gesture.current = { kind: "device", uid: device.uid, dx: p.x - device.x, dy: p.y - device.y, moved: false, before: doc };
+    svgRef.current?.setPointerCapture?.(e.pointerId);
+  };
+  handlers.current.terminal = (deviceUid, terminalId) => {
+    if (pointers.current.size >= 2) return; // second finger of a pinch
+    if (!wiringFrom) {
+      setWiringFrom({ deviceUid, terminalId });
+      setSelection({ kind: "device", uid: deviceUid });
+      return;
+    }
+    if (wiringFrom.deviceUid === deviceUid && wiringFrom.terminalId === terminalId) {
+      setWiringFrom(null);
+      setPointer(null);
+      return;
+    }
+    finishWire({ deviceUid, terminalId });
+  };
+  handlers.current.wireDown = (e, wireUid) => {
+    e.stopPropagation();
+    if (!wiringFrom) setSelection({ kind: "wire", uid: wireUid });
+  };
+  const stable = useMemo(
+    () => ({
+      deviceDown: (e, d) => handlers.current.deviceDown(e, d),
+      terminal: (u, t) => handlers.current.terminal(u, t),
+      wireDown: (e, u) => handlers.current.wireDown(e, u),
+    }),
+    [],
+  );
+
+  // ---------- menu actions ----------
+  const newDiagram = () => {
+    if (!saveNow()) return;
+    try {
+      const { library, diagram } = store.createDiagram("Untitled Diagram");
+      refreshList(library);
+      openDiagram(diagram);
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const switchTo = (d) => {
+    if (d.id === currentId) {
+      setMenu("none");
+      return;
+    }
+    if (!saveNow()) {
+      setNotice({ kind: "error", text: "Couldn't save this diagram, so it's still open. Use Export to keep a copy." });
+      return;
+    }
+    const fresh = store.readLibrary().diagrams.find((x) => x.id === d.id);
+    if (fresh) openDiagram(fresh);
+    else showError(new Error("That diagram no longer exists."));
+  };
+
+  const deleteCurrent = () => {
+    if (currentId == null) return;
+    if (!confirmDelete) {
+      setConfirmDelete(true);
+      return;
+    }
+    try {
+      const { library } = store.deleteDiagram(currentId);
+      lastSaved.current = { id: null, name: "", doc: null, updatedAt: "" };
+      const next = store.sortedDiagrams(library)[0];
+      if (next) {
+        refreshList(library);
+        openDiagram(next);
+      } else {
+        const created = store.createDiagram("Untitled Diagram");
+        refreshList(created.library);
+        openDiagram(created.diagram);
+      }
+    } catch (err) {
+      showError(err);
+    }
+    setConfirmDelete(false);
+    setMenu("none");
+  };
+
+  const exportSvg = async () => {
+    setMenu("none");
+    await whenReady();
+    if (!svgRef.current) return;
+    const { bounds, name } = latest.current;
+    const markup = svgMarkup(svgRef.current, bounds, name);
+    download(new Blob([markup], { type: "image/svg+xml" }), fileName(name, "svg"));
+  };
+
+  const exportPng = async () => {
+    setMenu("none");
+    await whenReady();
+    if (!svgRef.current) return;
+    const { bounds, name } = latest.current;
+    try {
+      const blob = await svgToPng(svgMarkup(svgRef.current, bounds, name), bounds.w, bounds.h);
+      download(blob, fileName(name, "png"));
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const exportDiagram = () => {
+    setMenu("none");
+    download(diagramFile([{ name: store.cleanName(name), doc }]), fileName(name, "wiring.json"));
+  };
+
+  const backupAll = () => {
+    setMenu("none");
+    saveNow();
+    try {
+      const lib = store.readLibrary();
+      const date = new Date().toISOString().slice(0, 10);
+      download(diagramFile(store.sortedDiagrams(lib)), fileName(`Wiring diagrams backup ${date}`, "wiring.json"));
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const importFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    setMenu("none");
+    if (!file) return;
+    try {
+      const list = parseDiagramFile(await file.text(), file.name.replace(/\.wiring\.json$|\.json$/i, ""));
+      if (!saveNow()) return;
+      let first = null;
+      let library = null;
+      for (const item of list) {
+        const r = store.createDiagram(item.name, item.doc);
+        first ??= r.diagram;
+        library = r.library;
+      }
+      refreshList(library);
+      openDiagram(first);
+      setNotice({ kind: "info", text: list.length === 1 ? `Imported “${first.name}”.` : `Imported ${list.length} diagrams.` });
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  // ---------- render ----------
+  const selDevice = selection?.kind === "device" ? doc.devices.find((d) => d.uid === selection.uid) : undefined;
+  const selWire = selection?.kind === "wire" ? doc.wires.find((w) => w.uid === selection.uid) : undefined;
+  const fromDevice = wiringFrom ? doc.devices.find((d) => d.uid === wiringFrom.deviceUid) : undefined;
+  const fromTerminal = fromDevice ? DEVICE_BY_TYPE.get(fromDevice.type)?.terminals.find((t) => t.id === wiringFrom.terminalId) : undefined;
+  const fromName = fromTerminal?.name ?? fromTerminal?.label ?? "";
+  const toolBtn =
+    "flex h-9 min-w-9 items-center justify-center rounded-lg px-2 text-sm text-[var(--text)] hover:bg-[var(--surface-2)] disabled:opacity-35";
+
+  return (
+    <div className="flex h-dvh flex-col bg-[var(--bg)] text-[var(--text)]">
+      <header className="pt-safe relative z-30 border-b border-[var(--border)] bg-[var(--surface)]">
+        <div className="flex items-center gap-1 px-2 py-1.5">
+          <input
+            aria-label="Diagram name"
+            value={name}
+            maxLength={80}
+            onChange={(e) => setName(e.target.value)}
+            className="min-w-0 flex-1 rounded-lg bg-transparent px-1.5 py-1.5 text-sm font-semibold outline-none focus:bg-[var(--surface-2)] sm:px-2 sm:text-base"
+          />
+          <span className="mono hidden shrink-0 text-xs text-[var(--dim)] sm:block" aria-live="polite">
+            {saveStatus === "saving" ? "Saving…" : saveStatus === "saved" ? "Saved" : ""}
+          </span>
+          {saveStatus === "error" && (
+            <button type="button" className={`${toolBtn} text-red-300`} onClick={saveNow}>
+              Retry save
+            </button>
+          )}
+          <button type="button" aria-label="Undo" title="Undo" className={toolBtn} disabled={hist.past.length === 0} onClick={undo}>
+            ↶
+          </button>
+          <button type="button" aria-label="Redo" title="Redo" className={toolBtn} disabled={hist.future.length === 0} onClick={redo}>
+            ↷
+          </button>
+          <button type="button" aria-label="Zoom out" title="Zoom out" className={toolBtn} onClick={() => zoomBy(0.8)}>
+            −
+          </button>
+          <button type="button" aria-label="Zoom in" title="Zoom in" className={toolBtn} onClick={() => zoomBy(1.25)}>
+            +
+          </button>
+          <button type="button" aria-label="Fit diagram to screen" className={toolBtn} onClick={() => fitView()}>
+            Fit
+          </button>
+          <button
+            type="button"
+            aria-label="Diagram menu"
+            aria-expanded={menu !== "none"}
+            className={toolBtn}
+            onClick={() => {
+              setMenu(menu === "menu" ? "none" : "menu");
+              setConfirmClear(false);
+              setConfirmDelete(false);
+            }}
+          >
+            ⋯
+          </button>
+        </div>
+
+        {notice && (
+          <div className={`flex items-start gap-2 px-3 pb-1.5 text-xs ${notice.kind === "error" ? "text-red-300" : "text-[var(--dim)]"}`} role="status">
+            <p className="flex-1">{notice.text}</p>
+            <button type="button" className="min-h-0 px-1 font-semibold" aria-label="Dismiss message" onClick={() => setNotice(null)}>
+              ✕
+            </button>
+          </div>
+        )}
+
+        {menu !== "none" && (
+          <div className="absolute top-full right-2 z-40 mt-1 w-72 max-w-[92vw] rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2 shadow-2xl">
+            {menu === "menu" ? (
+              <div className="flex flex-col">
+                <MenuItem label="New diagram" onClick={newDiagram} />
+                <MenuItem label="Open diagram…" onClick={() => setMenu("open")} />
+                <MenuItem label="Export as SVG" onClick={exportSvg} />
+                <MenuItem label="Export as PNG" onClick={exportPng} />
+                <MenuItem label="Export diagram file" onClick={exportDiagram} />
+                <MenuItem label="Back up all diagrams" onClick={backupAll} />
+                <MenuItem label="Import diagram file…" onClick={() => fileInputRef.current?.click()} />
+                <MenuItem label={snap ? "Snap to grid: On" : "Snap to grid: Off"} onClick={() => setSnap(!snap)} />
+                <MenuItem label={grid ? "Grid: On" : "Grid: Off"} onClick={() => setGrid(!grid)} />
+                <MenuItem
+                  label={confirmClear ? "Tap again to clear everything" : "Clear canvas"}
+                  danger={confirmClear}
+                  onClick={() => {
+                    if (!confirmClear) {
+                      setConfirmClear(true);
+                      return;
+                    }
+                    commit(EMPTY_DOC);
+                    setSelection(null);
+                    setConfirmClear(false);
+                    setMenu("none");
+                  }}
+                />
+                <MenuItem label={confirmDelete ? "Tap again to delete this diagram" : "Delete this diagram"} danger={confirmDelete} onClick={deleteCurrent} />
+              </div>
+            ) : (
+              <div className="flex max-h-[60dvh] flex-col overflow-y-auto">
+                <p className="px-2 py-1 text-xs font-semibold tracking-wide text-[var(--dim)] uppercase">Your diagrams</p>
+                {diagrams.map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    className={`rounded-lg px-2 py-2 text-left hover:bg-[var(--surface-2)] ${d.id === currentId ? "bg-[var(--surface-2)] font-semibold" : ""}`}
+                    onClick={() => switchTo(d)}
+                  >
+                    <span className="block truncate">{d.id === currentId ? name : d.name}</span>
+                    <span className="mono block text-xs text-[var(--dim)]">{new Date(d.updatedAt).toLocaleString()}</span>
+                  </button>
+                ))}
+                <MenuItem label="＋ New diagram" onClick={newDiagram} />
+              </div>
+            )}
+          </div>
+        )}
+        <input ref={fileInputRef} type="file" accept=".json,application/json" className="hidden" onChange={importFile} />
+      </header>
+
+      <div className="flex min-h-0 flex-1">
+        <aside className="hidden w-64 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--surface)] md:flex">
+          <Palette onAdd={addDevice} />
+        </aside>
+
+        <section ref={sectionRef} className="relative min-w-0 flex-1 overflow-hidden bg-[var(--paper)]">
+          <svg
+            ref={svgRef}
+            className="block h-full w-full touch-none select-none"
+            role="img"
+            aria-label="Wiring diagram canvas"
+            onPointerDownCapture={onPointerDownCapture}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={onPointerUp}
+          >
+            <defs>
+              <pattern id="grid-small" width="20" height="20" patternUnits="userSpaceOnUse">
+                <path d="M20 0 H0 V20" fill="none" stroke="#d7e3ef" strokeWidth="0.7" />
+              </pattern>
+              <pattern id="grid-large" width="100" height="100" patternUnits="userSpaceOnUse">
+                <path d="M100 0 H0 V100" fill="none" stroke="#b9cfe2" strokeWidth="1" />
+              </pattern>
+            </defs>
+            <g data-world transform={`translate(${view.x} ${view.y}) scale(${view.k})`}>
+              {grid ? (
+                <g data-export-hide>
+                  <rect x={-4000} y={-4000} width={8000} height={8000} fill="url(#grid-small)" onPointerDown={onBackgroundDown} />
+                  <rect x={-4000} y={-4000} width={8000} height={8000} fill="url(#grid-large)" pointerEvents="none" />
+                </g>
+              ) : (
+                <rect data-export-hide x={-4000} y={-4000} width={8000} height={8000} fill="#fbfcfe" onPointerDown={onBackgroundDown} />
+              )}
+
+              {doc.wires.map((w) => {
+                const r = routes.get(w.uid);
+                return r ? (
+                  <WireView key={w.uid} wire={w} route={r} selected={selection?.kind === "wire" && selection.uid === w.uid} onPointerDown={stable.wireDown} />
+                ) : null;
+              })}
+              {preview && (
+                <path data-export-hide d={preview.d} fill="none" stroke={wireStyle.color} strokeWidth={2.6} strokeDasharray="6 4" strokeLinecap="round" pointerEvents="none" />
+              )}
+
+              {doc.devices.map((d) => {
+                const def = DEVICE_BY_TYPE.get(d.type);
+                if (!def) return null;
+                return (
+                  <DeviceView
+                    key={d.uid}
+                    device={d}
+                    def={def}
+                    selected={selection?.kind === "device" && selection.uid === d.uid}
+                    wiring={wiringFrom != null}
+                    wiringTerminal={wiringFrom?.deviceUid === d.uid ? wiringFrom.terminalId : null}
+                    onPointerDown={stable.deviceDown}
+                    onTerminal={stable.terminal}
+                  />
+                );
+              })}
+
+              {doc.wires.map((w) => {
+                const r = routes.get(w.uid);
+                return r ? <WireStubs key={`stub-${w.uid}`} wire={w} route={r} /> : null;
+              })}
+              {preview && (
+                <path
+                  data-export-hide
+                  d={`M ${preview.a.x} ${preview.a.y} L ${preview.stubA.x} ${preview.stubA.y}`}
+                  fill="none"
+                  stroke={wireStyle.color}
+                  strokeWidth={2.6}
+                  strokeDasharray="6 4"
+                  strokeLinecap="round"
+                  pointerEvents="none"
+                />
+              )}
+
+              {doc.devices.map((d) => {
+                const def = DEVICE_BY_TYPE.get(d.type);
+                if (!def || !d.label || def.labelPos !== "below") return null;
+                return <BelowLabel key={`label-${d.uid}`} device={d} def={def} />;
+              })}
+            </g>
+          </svg>
+
+          {wiringFrom && (
+            <div className="absolute top-3 left-1/2 z-20 flex w-[min(94%,520px)] -translate-x-1/2 items-center gap-2 rounded-xl bg-[var(--surface)] px-3 py-2 text-sm shadow-xl">
+              <span className="flex-1">
+                {fromName ? (
+                  <>
+                    Wiring from <strong>{fromName}</strong> — tap any glowing point to add the wire, or tap empty space to end it there.
+                  </>
+                ) : (
+                  "Tap any glowing point to add the wire, or tap empty space to end it there."
+                )}
+              </span>
+              <button
+                type="button"
+                className="shrink-0 rounded-lg bg-[var(--accent)] px-3 py-1.5 font-semibold text-[var(--on-accent)]"
+                onClick={() => {
+                  setWiringFrom(null);
+                  setPointer(null);
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
+          {currentId == null && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-6 text-center">
+              <p className="mono text-sm text-[#5b7186]">Loading your diagrams…</p>
+            </div>
+          )}
+          {currentId != null && doc.devices.length === 0 && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-6 text-center">
+              <p className="mono max-w-sm text-sm leading-relaxed text-[#5b7186]">
+                Tap a device in the palette to place it.
+                <br />
+                Then tap one of its terminals, and tap another device's terminal, to wire them together.
+              </p>
+            </div>
+          )}
+
+          {selDevice && !wiringFrom && (
+            <div className="absolute bottom-3 left-1/2 z-20 w-[min(96%,600px)] -translate-x-1/2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2 shadow-2xl">
+              <div className="flex items-center gap-1.5">
+                <input
+                  aria-label="Device label"
+                  value={selDevice.label}
+                  maxLength={60}
+                  placeholder="Label"
+                  onFocus={labelFocus}
+                  onBlur={labelBlur}
+                  onChange={(e) => updateDevice(selDevice.uid, { label: e.target.value }, false)}
+                  className="mono min-w-0 flex-1 rounded-lg bg-[var(--surface-2)] px-2.5 py-2 text-sm outline-none"
+                />
+                <IconButton label="Rotate device" onClick={() => updateDevice(selDevice.uid, { rotation: (selDevice.rotation + 90) % 360 })}>
+                  ⟳
+                </IconButton>
+                <IconButton label="Make device smaller" onClick={() => updateDevice(selDevice.uid, { scale: Math.max(0.5, +(selDevice.scale - 0.15).toFixed(2)) })}>
+                  −
+                </IconButton>
+                <IconButton label="Make device bigger" onClick={() => updateDevice(selDevice.uid, { scale: Math.min(2.2, +(selDevice.scale + 0.15).toFixed(2)) })}>
+                  +
+                </IconButton>
+                <IconButton
+                  label="Duplicate device"
+                  onClick={() => {
+                    const copy = { ...selDevice, uid: uid(), x: snapTo(selDevice.x + 30), y: snapTo(selDevice.y + 30) };
+                    commit({ ...doc, devices: [...doc.devices, copy] });
+                    setSelection({ kind: "device", uid: copy.uid });
+                  }}
+                >
+                  ⧉
+                </IconButton>
+                <IconButton label="Delete device" danger onClick={deleteSelection}>
+                  🗑
+                </IconButton>
+              </div>
+              <p className="px-1 pt-1 text-xs text-[var(--dim)]">
+                Drag to move. Tap a glowing terminal point to start a wire — every point on the canvas will glow, then tap the second point to land it.
+              </p>
+            </div>
+          )}
+
+          {selWire && !wiringFrom && (
+            <div className="absolute bottom-3 left-1/2 z-20 w-[min(96%,600px)] -translate-x-1/2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2 shadow-2xl">
+              <div className="flex items-center gap-1.5">
+                <input
+                  aria-label="Wire label"
+                  value={selWire.label}
+                  maxLength={40}
+                  placeholder="Wire label (e.g. Two Conductor)"
+                  onFocus={labelFocus}
+                  onBlur={labelBlur}
+                  onChange={(e) => updateWire(selWire.uid, { label: e.target.value }, false)}
+                  className="mono min-w-0 flex-1 rounded-lg bg-[var(--surface-2)] px-2.5 py-2 text-sm outline-none"
+                />
+                <IconButton label="Delete wire" danger onClick={deleteSelection}>
+                  🗑
+                </IconButton>
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                {WIRE_COLORS.map((c) => (
+                  <button
+                    key={c.value}
+                    type="button"
+                    aria-label={`Wire color ${c.name}`}
+                    title={c.name}
+                    onClick={() => updateWire(selWire.uid, { color: c.value })}
+                    className={`h-8 w-8 rounded-full border-2 ${selWire.color === c.value ? "border-[var(--accent)]" : "border-[var(--border)]"}`}
+                    style={{ backgroundColor: c.value }}
+                  />
+                ))}
+              </div>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                <Segmented
+                  label="Wire style"
+                  options={[
+                    { value: "solid", text: "Solid" },
+                    { value: "dashed", text: "Dashed / poly" },
+                  ]}
+                  value={selWire.style}
+                  onChange={(v) => updateWire(selWire.uid, { style: v })}
+                />
+                <Segmented
+                  label="Wire route"
+                  options={[
+                    { value: "elbow", text: "Elbow" },
+                    { value: "straight", text: "Straight" },
+                    { value: "curve", text: "Curve" },
+                  ]}
+                  value={selWire.route}
+                  onChange={(v) => updateWire(selWire.uid, { route: v })}
+                />
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+
+      <div className="pb-safe border-t border-[var(--border)] bg-[var(--surface)] md:hidden">
+        <button type="button" aria-expanded={paletteOpen} className="flex w-full items-center justify-between px-4 py-2.5 font-semibold" onClick={() => setPaletteOpen(!paletteOpen)}>
+          <span>＋ Add device</span>
+          <span aria-hidden="true">{paletteOpen ? "▾" : "▴"}</span>
+        </button>
+        {paletteOpen && (
+          <div className="h-[34dvh]">
+            <Palette onAdd={addDevice} />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

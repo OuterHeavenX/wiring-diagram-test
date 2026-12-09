@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --bg: #0e2438;
+  --surface: #173550;
+  --surface-2: #1e4062;
+  --text: #eef4fa;
+  --dim: #9fb6c9;
+  --border: #2a4a68;
+  --accent: #e8590c;
+  --on-accent: #fff;
+  --paper: #fbfcfe;
+  --ink: #17222c;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #081826;
+    --surface: #10283f;
+    --surface-2: #16334f;
+    --border: #21425f;
+  }
+}
+
+@layer base {
+  button,
+  [role="button"],
+  select,
+  summary,
+  input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    overscroll-behavior: none;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", Ubuntu, Cantarell,
+      "Helvetica Neue", sans-serif;
+  }
+}
+
+.mono {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+/* Keep bars clear of the notch / home indicator. */
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.pb-safe {
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
+}
+
+/* Terminal glow while wiring. */
+.terminal-point {
+  filter: drop-shadow(0 0 3px #e8590c73);
+}
+.terminal-target,
+.terminal-start {
+  filter: drop-shadow(0 0 5px #e8590cf2) drop-shadow(0 0 13px #ffb020cc);
+}
+.terminal-halo {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: terminal-pulse 1.1s ease-in-out infinite;
+}
+@keyframes terminal-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.82);
+  }
+  50% {
+    opacity: 0.8;
+    transform: scale(1.18);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .terminal-halo {
+    animation: none;
+    opacity: 0.6;
+  }
+}

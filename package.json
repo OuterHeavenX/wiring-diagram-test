@@ -1,0 +1,19 @@
+{
+  "name": "wiring-diagram-app",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Standalone HVAC wiring-diagram drawing app. Builds to one self-contained index.html.",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/test.mjs"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.0",
+    "tailwindcss": "^4.3.0"
+  }
+}

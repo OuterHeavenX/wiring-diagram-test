@@ -1,0 +1,183 @@
+// SVG pieces drawn on the canvas: wires, devices and their labels.
+// Memoized so dragging one device doesn't redraw everything else.
+
+import { memo } from "react";
+import { INK, MONO } from "../devices/shapes.jsx";
+
+const HALO = "#fbfcfe";
+
+/** A routed wire. The thick transparent copy on top makes it easy to tap. */
+export const WireView = memo(function WireView({ wire, route, selected, onPointerDown }) {
+  const { a, b, d, labelPoint } = route;
+  return (
+    <g>
+      {selected && <path data-export-hide d={d} fill="none" stroke="#e8590c" strokeWidth={7} strokeOpacity={0.45} strokeLinecap="round" />}
+      <path
+        d={d}
+        fill="none"
+        stroke={wire.color}
+        strokeWidth={2.6}
+        strokeLinecap="round"
+        strokeLinejoin={wire.route === "straight" ? "miter" : "round"}
+        strokeDasharray={wire.style === "dashed" ? "7 5" : undefined}
+      />
+      <circle cx={a.x} cy={a.y} r={3.6} fill={wire.color} />
+      <circle cx={b.x} cy={b.y} r={3.6} fill={wire.color} />
+      {wire.label && (
+        <text
+          x={labelPoint.x}
+          y={labelPoint.y - 7}
+          textAnchor="middle"
+          fontFamily={MONO}
+          fontSize={12}
+          fontWeight={600}
+          fill={INK}
+          stroke={HALO}
+          strokeWidth={3.5}
+          paintOrder="stroke"
+        >
+          {wire.label}
+        </text>
+      )}
+      <path data-export-hide d={d} fill="none" stroke="transparent" strokeWidth={20} onPointerDown={(e) => onPointerDown(e, wire.uid)} />
+    </g>
+  );
+});
+
+/** The short piece of wire from the terminal to the device edge, drawn above devices. */
+export const WireStubs = memo(function WireStubs({ wire, route }) {
+  const dash = wire.style === "dashed" ? "7 5" : undefined;
+  return (
+    <g pointerEvents="none">
+      <path d={`M ${route.a.x} ${route.a.y} L ${route.stubA.x} ${route.stubA.y}`} fill="none" stroke={wire.color} strokeWidth={2.6} strokeLinecap="round" strokeDasharray={dash} />
+      <path d={`M ${route.b.x} ${route.b.y} L ${route.stubB.x} ${route.stubB.y}`} fill="none" stroke={wire.color} strokeWidth={2.6} strokeLinecap="round" strokeDasharray={dash} />
+      <circle cx={route.a.x} cy={route.a.y} r={3.6} fill={wire.color} />
+      <circle cx={route.b.x} cy={route.b.y} r={3.6} fill={wire.color} />
+    </g>
+  );
+});
+
+/**
+ * A placed device with its terminals.
+ * wiringTerminal: id of this device's terminal a wire is being drawn from (or null)
+ * wiring: true while any wire is being drawn (all terminals glow)
+ */
+export const DeviceView = memo(function DeviceView({ device, def, selected, wiring, wiringTerminal, onPointerDown, onTerminal }) {
+  const lines = device.label.split("\n");
+  const labelX = def.labelX ?? def.w / 2;
+  const showTerminalText = (selected || wiring) && !def.ownTerminalLabels;
+  const focusable = selected || wiring;
+  return (
+    <g
+      transform={`translate(${device.x} ${device.y}) rotate(${device.rotation}) scale(${device.scale}) translate(${-def.w / 2} ${-def.h / 2})`}
+      onPointerDown={(e) => onPointerDown(e, device)}
+      style={{ cursor: "grab" }}
+    >
+      {selected && (
+        <rect data-export-hide x={-7} y={-7} width={def.w + 14} height={def.h + 14} fill="none" stroke="#e8590c" strokeWidth={1.8 / device.scale} strokeDasharray="6 4" rx={6} />
+      )}
+      <rect x={0} y={0} width={def.w} height={def.h} fill="transparent" />
+      {def.draw()}
+      {device.label && def.labelPos === "inside" && (
+        <text
+          x={labelX}
+          y={def.h / 2 - (lines.length - 1) * 8 + (def.labelDy ?? 22)}
+          textAnchor="middle"
+          fontFamily={MONO}
+          fontSize={def.labelSize ?? 13}
+          fontWeight={700}
+          fill={INK}
+        >
+          {lines.map((line, i) => (
+            <tspan key={i} x={labelX} dy={i === 0 ? 0 : 16}>
+              {line}
+            </tspan>
+          ))}
+        </text>
+      )}
+      <g data-export-hide>
+        {def.terminals.map((t) => {
+          const isStart = wiringTerminal === t.id;
+          const isTarget = wiring && !isStart;
+          const lit = isStart || isTarget;
+          return (
+            <g key={t.id}>
+              <g className={isStart ? "terminal-start" : isTarget ? "terminal-target" : "terminal-point"} pointerEvents="none">
+                <circle className={lit ? "terminal-halo" : undefined} cx={t.x} cy={t.y} r={isStart ? 13 : isTarget ? 11 : 9} fill="#ffb020" opacity={lit ? undefined : 0.16} />
+                {lit && <circle cx={t.x} cy={t.y} r={isStart ? 10 : 8.5} fill="none" stroke="#e8590c" strokeWidth={2.4} />}
+                <circle
+                  cx={t.x}
+                  cy={t.y}
+                  r={isStart ? 7.5 : isTarget ? 6.5 : 5}
+                  fill={isStart ? "#e8590c" : isTarget ? "#ffb020" : "#ffffff"}
+                  stroke={lit ? "#9a3412" : INK}
+                  strokeWidth={lit ? 2.2 : 1.8}
+                />
+              </g>
+              {showTerminalText && (
+                <text
+                  x={t.x}
+                  y={t.y >= def.h - 2 ? t.y + 17 : t.y - 13}
+                  textAnchor="middle"
+                  fontFamily={MONO}
+                  fontSize={lit ? 11 : 9.5}
+                  fontWeight={700}
+                  fill={isStart ? "#9a3412" : INK}
+                  stroke={HALO}
+                  strokeWidth={3.5}
+                  paintOrder="stroke"
+                  pointerEvents="none"
+                >
+                  {t.label}
+                </text>
+              )}
+              <circle
+                cx={t.x}
+                cy={t.y}
+                r={16}
+                fill="transparent"
+                role="button"
+                aria-label={`Terminal ${t.name ?? t.label} on ${device.label || def.name}`}
+                aria-pressed={isStart}
+                tabIndex={focusable ? 0 : -1}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onTerminal(device.uid, t.id);
+                  }
+                }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onTerminal(device.uid, t.id);
+                }}
+                style={{ cursor: "crosshair" }}
+              />
+            </g>
+          );
+        })}
+      </g>
+    </g>
+  );
+});
+
+/** Label printed under a device (for labelPos "below"). */
+export const BelowLabel = memo(function BelowLabel({ device, def }) {
+  const offset = (Math.max(def.w, def.h) / 2) * device.scale;
+  return (
+    <text
+      x={device.x}
+      y={device.y + offset + 17}
+      textAnchor="middle"
+      fontFamily={MONO}
+      fontSize={13}
+      fontWeight={600}
+      fill={INK}
+      stroke={HALO}
+      strokeWidth={3.5}
+      paintOrder="stroke"
+      pointerEvents="none"
+    >
+      {device.label}
+    </text>
+  );
+});
