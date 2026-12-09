@@ -7,7 +7,7 @@ import { IconButton, MenuItem, Segmented } from "./components/ui.jsx";
 import { DEVICE_BY_TYPE } from "./devices/library.jsx";
 import { EMPTY_DOC, WIRE_COLORS, colorAtEnd, detachLooseTies, uid } from "./lib/diagram.js";
 import { diagramFile, download, fileName, parseDiagramFile, svgMarkup, svgToPng } from "./lib/exporters.js";
-import { nearestOnPolyline, pushOutOfDevices, terminalPoint } from "./lib/geometry.js";
+import { distanceToPolyline, nearestOnPolyline, pushOutOfDevices, terminalPoint } from "./lib/geometry.js";
 import { historyReducer, initialHistory } from "./lib/history.js";
 import { junctionPoints, routeWire } from "./lib/router.js";
 import { useWireRoutes } from "./lib/routing.js";
@@ -21,6 +21,9 @@ const SAVE_DELAY_MS = 700;
 const clampZoom = (k) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, k));
 const touches = (wire, deviceUid) =>
   ("deviceUid" in wire.from && wire.from.deviceUid === deviceUid) || ("deviceUid" in wire.to && wire.to.deviceUid === deviceUid);
+
+/** While wiring, a tap this close to a wire (in screen pixels) ties onto it. */
+const TIE_REACH_PX = 24;
 
 // Spots around the screen center where new devices land, so they don't stack.
 const DROP_SPOTS = [
@@ -404,6 +407,13 @@ export default function App() {
     setSelection({ kind: "wire", uid: wire.uid });
   };
 
+  /** Finishes the wire being drawn by tying it onto another wire, near point p. */
+  const tieOnto = (wireUid, p) => {
+    const host = routes.get(wireUid);
+    const q = host ? nearestOnPolyline(host.points, p) : p;
+    finishWire({ wireUid, x: Math.round(q.x * 10) / 10, y: Math.round(q.y * 10) / 10 });
+  };
+
   const updateDevice = (deviceUid, patch, record = true) => {
     const next = { ...doc, devices: doc.devices.map((d) => (d.uid === deviceUid ? { ...d, ...patch } : d)) };
     dispatch(record ? { type: "commit", doc: next } : { type: "set", doc: next });
@@ -494,7 +504,21 @@ export default function App() {
     if (pointers.current.size >= 2) return; // second finger of a pinch
     if (wiringFrom) {
       const p = toWorld(e.clientX, e.clientY);
-      finishWire({ x: snapTo(p.x), y: snapTo(p.y) });
+      // A tap that just misses a wire ties onto it (fingers are wide);
+      // only a tap well clear of every wire leaves a loose end.
+      const reach = TIE_REACH_PX / view.k;
+      let near = null;
+      let nearDist = reach;
+      for (const w of doc.wires) {
+        const r = routes.get(w.uid);
+        const dist = r ? distanceToPolyline(r.points, p) : Infinity;
+        if (dist <= nearDist) {
+          nearDist = dist;
+          near = w.uid;
+        }
+      }
+      if (near) tieOnto(near, p);
+      else finishWire({ x: snapTo(p.x), y: snapTo(p.y) });
       return;
     }
     gesture.current = { kind: "pan", startX: e.clientX, startY: e.clientY, viewX: view.x, viewY: view.y, moved: false };
@@ -552,10 +576,7 @@ export default function App() {
       return;
     }
     // Tapping a wire while wiring ties the new wire onto it.
-    const host = routes.get(wireUid);
-    const tap = toWorld(e.clientX, e.clientY);
-    const p = host ? nearestOnPolyline(host.points, tap) : tap;
-    finishWire({ wireUid, x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 });
+    tieOnto(wireUid, toWorld(e.clientX, e.clientY));
   };
   const stable = useMemo(
     () => ({

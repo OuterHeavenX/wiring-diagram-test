@@ -7,7 +7,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const entry = `
   export * from "./src/lib/router.js";
   export * from "./src/lib/diagram.js";
-  export { nearestOnPolyline } from "./src/lib/geometry.js";
+  export { distanceToPolyline, nearestOnPolyline } from "./src/lib/geometry.js";
   export { pngScale, fileName, parseDiagramFile } from "./src/lib/exporters.js";
   export { obstacleBoxes, segmentHitsBox } from "./src/lib/geometry.js";
   export { DEVICES, DEVICE_BY_TYPE } from "./src/devices/library.jsx";
@@ -149,6 +149,14 @@ check(lib.layoutKey(sample) === lib.layoutKey({ ...sample, wires: sample.wires.m
   check(lib.colorAtEnd(d.wires, { wireUid: "h", x: 0, y: 0 }) === "#d92b2b", "tying onto a wire takes its color");
   const loose = lib.detachLooseTies([tied]);
   check(!("wireUid" in loose[0].to) && loose[0].to.x === 200, "deleting the host leaves the tied wire with a free end");
+}
+
+// Ties stay off a wire's bends (drawn rounded) and taps measure true distance.
+{
+  const L = [{ x: 0, y: 0 }, { x: 200, y: 0 }, { x: 200, y: 200 }];
+  const q = lib.nearestOnPolyline(L, { x: 230, y: -20 }); // nearest polyline point is the bend
+  check(q.y === 0 && q.x <= 170, "tie point is moved off a bend onto the straight part");
+  check(Math.abs(lib.distanceToPolyline(L, { x: 100, y: 12 }) - 12) < 1e-9, "distance to a wire is the true distance");
 }
 
 // Exports.
