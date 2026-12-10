@@ -264,6 +264,18 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   // priorLayout, not to widen the rule.
   const hook = await readFile(join(root, "src/lib/routing.js"), "utf8");
   check(/priorLayout\(routed\)/.test(hook) && !/routed\s*\.\s*source/.test(hook), "the app only reads the routes' own drawing through priorLayout");
+  // The same kind of rule for the canvas, which can't be rendered here either.
+  // A junction dot is the only mark that says two wires are joined rather than
+  // crossing, and the dots are worked out from whatever routes are on screen -
+  // so they may only be left off while those routes are still rough. Leave them
+  // off for as long as something is held instead, and they go missing from a
+  // drawing that is already routed: drag a label, or slide a device back where
+  // it came from, and an export made with a finger still down is right in every
+  // way except that every tee in it reads as a crossing. If this fails, gate the
+  // dots on the routes being ready, not on whether anything is being dragged.
+  const app = await readFile(join(root, "src/App.jsx"), "utf8");
+  const gate = /\bshowJunctions = ([^;\n]+);/.exec(app);
+  check(!!gate && /\broutesReady\b/.test(gate[1]), `the junction dots come back as soon as the routes are real (${gate ? gate[1] : "no gate found"})`);
   const edits = {
     "add a wire": (d) => d.wires.push(wire("w9", "g", "g", "r", "coil-c", { color: "#1e9e4a" })),
     "delete the last wire": (d) => d.wires.pop(),
@@ -352,6 +364,18 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   // One that joins two connections does change the drawing, and must say so.
   check(lib.routeWork(edit((d) => d.wires.push(wire("w9", "g", "g", "r", "coil-c"))), prior) > 1, "a wire joining two connections re-routes more");
 
+  // What lets a route be kept is that the connection it belongs to is still
+  // called the same thing. A connection is named after the first wire drawn on
+  // it, deliberately, and not after the grouping's own root, which moves about
+  // as wires come and go: name them that way and deleting one wire renames the
+  // connection every other wire on it belongs to, so none of their routes can
+  // be reused and the whole drawing is worked out again from nothing. No wire
+  // would move, so only the clock would ever show it.
+  const named = lib.wireBundles(base.wires);
+  const fewer = lib.wireBundles(base.wires.filter((w) => w.uid !== "w7"));
+  const kept = base.wires.filter((w) => w.uid !== "w7" && named.get(w.uid) === fewer.get(w.uid)).length;
+  check(kept === base.wires.length - 1, `deleting a wire leaves every other connection called what it was (${kept} of ${base.wires.length - 1})`);
+
   // The other side of that rule. A note box, a filter, a duct and a ball valve
   // have no terminals either, but wires go around them, so they are part of the
   // layout and moving one has to re-route. Tempting as it is to decide what the
@@ -360,6 +384,16 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   const blockers = [...lib.DEVICE_BY_TYPE].filter(([, def]) => def.obstacle !== false && def.terminals.length === 0).map(([t]) => t);
   check(blockers.length > 0 && blockers.every((t) => lib.routeWork(edit((d) => d.devices.push(dev("nb", t, 820, 640))), prior) === base.wires.length),
     `a device with no terminals that wires go around still re-routes the drawing (${blockers.join(", ")})`);
+
+  // That rule has a second half with nothing to test it on: a device wires can
+  // be run to, drawn so that other wires pass straight over it. The library has
+  // no such type today, which is why that half is untested rather than untrue.
+  // Say so out loud, so that adding one fails here instead of quietly going
+  // unchecked - and when it does, the answer is a case like the one above, not
+  // deleting this line.
+  const overlaid = [...lib.DEVICE_BY_TYPE].filter(([, def]) => def.obstacle === false && def.terminals.length > 0).map(([t]) => t);
+  check(overlaid.length === 0,
+    `no device is both wired to and routed over, so that half of the rule needs no case of its own${overlaid.length ? ` - write one for ${overlaid.join(", ")}` : ""}`);
 
   // And the drawing it leaves behind must be the right one.
   const onTheWire = (x, y) => lib.normalizeDoc({

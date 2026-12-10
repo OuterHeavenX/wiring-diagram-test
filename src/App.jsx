@@ -245,8 +245,13 @@ export default function App() {
 
   // Junction dots are decoration, and on a big drawing working them out costs
   // real time on every frame of a drag — when the wires under them are rough
-  // paths anyway. Leave them off until the device is put down.
-  const showJunctions = dragging == null || doc.wires.length <= 40;
+  // paths anyway. So leave them off only while that is really the case. Holding
+  // something isn't enough on its own: drag a label or an arrow and no wire can
+  // move, slide a device back into the square it came from and the real routes
+  // are already back, and in both the dots belong on screen with a finger still
+  // down. An export draws these same dots, and a drawing without them says
+  // every tee is two wires merely crossing.
+  const showJunctions = routesReady || dragging == null || doc.wires.length <= 40;
   const junctions = useMemo(
     () => (showJunctions ? junctionPoints(doc.wires, routes) : []),
     [doc.wires, routes, showJunctions],
