@@ -119,12 +119,13 @@ export function wireOrder(wires) {
  * Anything outside a query's reach adds nothing to the cost and cannot block a
  * step, so the answers are the same as looking at everything -- and because
  * hits come back in the order the items were placed, the arithmetic is too.
+ * Exported so the checks can hold it to the whole-list scan it replaced.
  */
 const BUCKET = 64;
 /** Most buckets along one side, so a sprawling drawing can't blow up memory. */
 const BUCKETS_MAX = 128;
 
-function bucketIndex(n, extentAt) {
+export function bucketIndex(n, extentAt) {
   const ext = new Float64Array(n * 4);
   let minX = Infinity;
   let minY = Infinity;
@@ -152,20 +153,32 @@ function bucketIndex(n, extentAt) {
   const cols = n > 0 ? Math.max(1, Math.floor(spanX / size) + 1) : 1;
   const rows = n > 0 ? Math.max(1, Math.floor(spanY / size) + 1) : 1;
   const cells = new Array(cols * rows);
-  // Spelt out rather than clamped with Math.min/Math.max so that a coordinate
-  // which isn't a number lands in a real bucket instead of none: every
-  // comparison here is false for NaN, which leaves it in the first one.
+  // Which bucket a coordinate belongs to. Spelt out rather than clamped with
+  // Math.min/Math.max so that it always answers with a bucket that exists: a
+  // drawing wide enough to overflow has an edge at infinity, and infinity less
+  // infinity is not a number, which no amount of clamping would rescue. Every
+  // comparison below is false for that, which leaves it in the first bucket.
   const cell = (v, lo, last) => {
     const c = Math.floor((v - lo) / size);
     return c >= last ? last : c >= 0 ? c : 0;
   };
-  const cx = (x) => cell(x, minX, cols - 1);
-  const cy = (y) => cell(y, minY, rows - 1);
+  // A corrupt saved file can carry a coordinate that isn't a number. It
+  // compares false against everything, so the whole-list scan this index
+  // replaced counted such an item as near whatever it was asked about, and
+  // counted everything as near such a question. Both halves of the index have
+  // to go on saying that, or it answers a different question from its own
+  // filter below: a side of the span that isn't a number opens to the whole
+  // grid, so an item like that goes in every bucket and a query like that
+  // looks in every bucket.
+  const loX = (x) => (x === x ? cell(x, minX, cols - 1) : 0);
+  const hiX = (x) => (x === x ? cell(x, minX, cols - 1) : cols - 1);
+  const loY = (y) => (y === y ? cell(y, minY, rows - 1) : 0);
+  const hiY = (y) => (y === y ? cell(y, minY, rows - 1) : rows - 1);
   for (let i = 0; i < n; i++) {
-    const x0 = cx(ext[i * 4]);
-    const y0 = cy(ext[i * 4 + 1]);
-    const x1 = cx(ext[i * 4 + 2]);
-    const y1 = cy(ext[i * 4 + 3]);
+    const x0 = loX(ext[i * 4]);
+    const y0 = loY(ext[i * 4 + 1]);
+    const x1 = hiX(ext[i * 4 + 2]);
+    const y1 = hiY(ext[i * 4 + 3]);
     for (let y = y0; y <= y1; y++) {
       for (let x = x0; x <= x1; x++) {
         const k = y * cols + x;
@@ -186,10 +199,10 @@ function bucketIndex(n, extentAt) {
       if (n === 0) return 0;
       round++;
       let count = 0;
-      const ax = cx(x0);
-      const ay = cy(y0);
-      const bx = cx(x1);
-      const by = cy(y1);
+      const ax = loX(x0);
+      const ay = loY(y0);
+      const bx = hiX(x1);
+      const by = hiY(y1);
       for (let y = ay; y <= by; y++) {
         for (let x = ax; x <= bx; x++) {
           const list = cells[y * cols + x];
@@ -705,6 +718,19 @@ export function routeAll(doc, prior) {
     }
   }
   return { routes, usage };
+}
+
+/**
+ * Where the next route starts from: the drawing the routes on screen were
+ * worked out from, together with those routes. It has to be the devices and
+ * wires they came from, not the ones being drawn now - pair the new drawing
+ * with the old routes and every wire looks as though it had already been
+ * routed, so nothing moves and the drawing goes stale. Taking only what the
+ * last result holds is what makes that mistake impossible to write.
+ */
+export function priorLayout(routed) {
+  if (!routed || !routed.key) return null;
+  return { devices: routed.source.devices, wires: routed.source.wires, routes: routed.routes };
 }
 
 /**

@@ -1,4 +1,5 @@
 // Quick checks for the parts with real logic. Run with: npm test
+import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
@@ -242,7 +243,24 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
     return lib.normalizeDoc(next);
   };
   const first = lib.routeAll(base);
-  const prior = { devices: base.devices, wires: base.wires, routes: first.routes };
+  // Built the way the app builds it - from the result it is holding on screen -
+  // so everything below rides on the app's own starting point. Handing over the
+  // drawing being edited instead of the one the routes came from would make
+  // every wire look as if it had been routed already, and a dragged device
+  // would leave all its wires behind.
+  const held = { key: lib.layoutKey(base), source: base, routes: first.routes, usage: first.usage };
+  const prior = lib.priorLayout(held);
+  check(
+    prior.devices === base.devices && prior.wires === base.wires && prior.routes === first.routes,
+    "the next route starts from the drawing the routes on screen came from",
+  );
+  check(lib.priorLayout(null) === null && lib.priorLayout({ key: null, source: base, routes: first.routes }) === null, "with nothing routed yet it starts from nothing");
+  // useWireRoutes is a React hook and can't be run here, so the one line that
+  // hands the starting point to the router is read instead. Everything else
+  // about the fast path is checked through priorLayout above; this is only to
+  // make sure the app still goes through it.
+  const hook = await readFile(join(root, "src/lib/routing.js"), "utf8");
+  check(/=\s*priorLayout\(routed\)/.test(hook), "the app starts its next route from priorLayout");
   const edits = {
     "add a wire": (d) => d.wires.push(wire("w9", "g", "g", "r", "coil-c", { color: "#1e9e4a" })),
     "delete the last wire": (d) => d.wires.pop(),
@@ -252,12 +270,15 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
     "recolour the last wire": (d) => (d.wires.at(-1).color = "#1e9e4a"),
     "join two nets": (d) => d.wires.push(wire("w9", "g", "g", "t", "c", { color: "#22262b" })),
     "change a route style": (d) => (d.wires[2].route = "curve"),
+    "curve a wire others follow": (d) => (d.wires[0].route = "curve"),
+    "slide a tie along its wire": (d) => (d.wires[7].to = { wireUid: "w1", x: 430, y: 1015 }),
     "relabel a wire": (d) => (d.wires[1].label = "C"),
     "dash a wire": (d) => (d.wires[1].style = "dashed"),
     "move a device": (d) => (d.devices[1].x += 80),
     "turn a device": (d) => (d.devices[2].rotation = 180),
     "resize a device": (d) => (d.devices[3].scale = 0.8),
     "add a device": (d) => d.devices.push(dev("q", "relay", 1700, 1200)),
+    "change what a device is": (d) => (d.devices[2].type = "contactor"),
     "delete a wired device": (d) => (d.devices = d.devices.filter((x) => x.uid !== "t")),
     "reorder the wires": (d) => d.wires.reverse(),
     "move the label": (d) => (d.devices[5].x += 400),
@@ -270,9 +291,22 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   }
   check(moved.length === 0, `an edit routes the same as a fresh start (${Object.keys(edits).length} edits)${moved.length ? `: ${moved.join(", ")}` : ""}`);
 
+  // No wire may move without the drawing's key moving with it. That key is what
+  // decides whether the app routes again at all, and which of the layouts it
+  // has kept is the one on screen; a key that stops noticing something leaves
+  // wires where they were, and one that stops changing leaves none drawn at
+  // all. Checking that it stays the same for a label is only half the rule.
+  const baseShot = snap(base, null);
+  const unkeyed = [];
+  for (const [name, fn] of Object.entries(edits)) {
+    const next = edit(fn);
+    if (snap(next, null) !== baseShot && lib.layoutKey(next) === lib.layoutKey(base)) unkeyed.push(name);
+  }
+  check(unkeyed.length === 0, `an edit that moves a wire changes the drawing's key${unkeyed.length ? `: ${unkeyed.join(", ")}` : ""}`);
+
   // Chained, so each result becomes the next edit's starting point.
   let chain = base;
-  let chained = { devices: base.devices, wires: base.wires, routes: first.routes };
+  let chained = lib.priorLayout(held);
   const drifted = [];
   for (const [name, fn] of Object.entries(edits)) {
     const next = lib.normalizeDoc(JSON.parse(JSON.stringify(chain)));
@@ -287,7 +321,7 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
     });
     if (!same) drifted.push(name);
     chain = doc;
-    chained = { devices: doc.devices, wires: doc.wires, routes: step.routes };
+    chained = lib.priorLayout({ key: lib.layoutKey(doc), source: doc, routes: step.routes, usage: step.usage });
   }
   check(drifted.length === 0, `edits chained one after another stay exact${drifted.length ? `: ${drifted.join(", ")}` : ""}`);
 
@@ -321,6 +355,27 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   const unblocked = lib.routeAll(after, { devices: before.devices, wires: before.wires, routes: blocked.routes });
   check(blocked.routes.get("w1").d !== lib.routeAll(onTheWire(820, 1340)).routes.get("w1").d, "a note box on a wire bends it");
   check(unblocked.routes.get("w1").d === lib.routeAll(after).routes.get("w1").d, "moving a note box off a wire straightens it again");
+
+  // A wire can start on another wire as well as end on one. Sliding such a
+  // start along its host moves the wire, and the connection it belongs to is
+  // named after the host whatever the coordinates are, so comparing the ends
+  // themselves is the only thing that can notice.
+  const tied = (x, y) => lib.normalizeDoc({
+    devices: [dev("a", "transformer", 200, 400), dev("b", "relay", 1100, 400), dev("c", "zone-controller", 700, 1100)],
+    wires: [
+      wire("h", "a", "r", "b", "24v"),
+      { uid: "s", from: { wireUid: "h", x, y }, to: { deviceUid: "c", terminalId: "r" }, color: "#d92b2b", style: "solid", route: "elbow", label: "" },
+    ],
+  });
+  const atStart = tied(500, 448);
+  const slid = tied(800, 448);
+  const startRoutes = lib.routeAll(atStart);
+  const fromPrior = lib.priorLayout({ key: lib.layoutKey(atStart), source: atStart, routes: startRoutes.routes });
+  const slidStep = lib.routeAll(slid, fromPrior);
+  const slidFresh = lib.routeAll(slid);
+  check(startRoutes.routes.get("s").d !== slidFresh.routes.get("s").d, "sliding where a wire starts moves it");
+  check(slidStep.routes.get("s").d === slidFresh.routes.get("s").d, "sliding where a wire starts re-routes it");
+  check(lib.layoutKey(slid) !== lib.layoutKey(atStart), "sliding where a wire starts changes the drawing");
 }
 
 // A saved file can hold numbers no drawing should have - a width too big to
@@ -372,6 +427,82 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   const was = "907.84,227.16 907.84,179.16 305.56,179.16 305.56,321.24 304.42,321.24";
   const now = lib.routeAll(inverted).routes.get("w0").points.map((q) => `${q.x},${q.y}`).join(" ");
   check(now === was, `inside-out devices are still seen when routing${now === was ? "" : `\n     expected ${was}\n     got      ${now}`}`);
+
+  // And the same thing the other way up. A box can be inside out on one axis
+  // only - tall enough to survive the clearance it is grown by, narrow enough
+  // not to - so a drawing that catches the mistake left to right says nothing
+  // about top to bottom. This fuse is turned and shrunk until exactly that
+  // happens; the check below says so, so that it keeps its point if the
+  // clearances ever change.
+  const flippedInY = lib.normalizeDoc({
+    devices: [
+      { uid: "d0", type: "smoke-detector", x: 530, y: 640, label: "", rotation: 270, scale: -1.35 },
+      { uid: "d1", type: "fuse", x: 382, y: 290, label: "", rotation: 90, scale: -1.039 },
+      { uid: "d2", type: "ball-valve", x: 754, y: 148, label: "", rotation: 0, scale: -1.351 },
+    ],
+    wires: [{ uid: "w1", from: { deviceUid: "d1", terminalId: "a" }, to: { deviceUid: "d0", terminalId: "alarm" }, color: "#c92a2a", style: "solid", route: "straight", label: "" }],
+  });
+  const oneAxis = lib.obstacleBoxes(flippedInY.devices, 36).some((b) => b.top > b.bottom && b.left < b.right);
+  check(oneAxis, "a device can be inside out top to bottom while it is the right way round side to side");
+  const wasY = "382,337.794 382,289.794 536,289.794 536,675.1 584,675.1";
+  const nowY = lib.routeAll(flippedInY).routes.get("w1").points.map((q) => `${q.x},${q.y}`).join(" ");
+  check(nowY === wasY, `a device inside out top to bottom is seen too${nowY === wasY ? "" : `\n     expected ${wasY}\n     got      ${nowY}`}`);
+}
+
+// The quick lookup answers "what is near here?" for the search. It has to give
+// the same answer as the whole-list scan it replaced, including for the numbers
+// a corrupt saved file can hold: one that isn't a number compares false against
+// everything, so such an item counts as near anything asked about, and such a
+// question counts everything as near. Both halves of the lookup have to agree
+// about that, or it finds less than its own filter would keep.
+{
+  const agrees = (items, probes) => {
+    const ix = lib.bucketIndex(items.length, (i) => items[i]);
+    const found = (q) => {
+      const n = ix.near(q[0], q[1], q[2], q[3]);
+      return Array.from(ix.hits.slice(0, n)).join(",");
+    };
+    const scanned = (q) =>
+      items
+        .map((e, i) => i)
+        .filter((i) => !(items[i][0] > q[2] || items[i][2] < q[0] || items[i][1] > q[3] || items[i][3] < q[1]))
+        .join(",");
+    return probes.filter((q) => found(q) !== scanned(q));
+  };
+  // A drawing's worth of items, spread far enough apart to fill a real grid of
+  // buckets, with two whose coordinates aren't numbers.
+  const spread = [
+    [0, 0, 10, 10],
+    [500, 500, 520, 520],
+    [NaN, NaN, NaN, NaN],
+    [2000, 1000, 2100, 1100],
+    [NaN, 500, NaN, 520],
+    [7900, 7900, 8000, 8000],
+    [40, 7000, 60, 7020],
+  ];
+  const probes = [
+    [0, 0, 10, 10],
+    [495, 495, 525, 525],
+    [1, 1, 2, 2],
+    [NaN, NaN, NaN, NaN],
+    [NaN, 500, NaN, 520],
+    [500, NaN, 520, NaN],
+    [7899, 7899, 8001, 8001],
+    [3000, 3000, 3000, 3000],
+    [-1e308, -1e308, 1e308, 1e308],
+    [1e309, 1e309, 1e309, 1e309],
+    [-1e309, -1e309, 1e309, 1e309],
+    [0, 0, 8000, 8000],
+  ];
+  const wrong = agrees(spread, probes);
+  check(wrong.length === 0, `the quick lookup finds what the whole-list scan would (${probes.length} questions)${wrong.length ? `: ${JSON.stringify(wrong)}` : ""}`);
+  // And a drawing too wide to measure, where the whole grid collapses to one
+  // bucket: that is the whole-list scan again, so it must answer like one. The
+  // last item is a device scaled past what a number can hold, so its edges are
+  // at infinity - and the width of the drawing it is in isn't a number at all.
+  const huge = [...spread, [-1e308, -1e308, -1e308, -1e308], [1e308, 1e308, 1e308, 1e308], [-Infinity, -Infinity, Infinity, Infinity]];
+  const wrongHuge = agrees(huge, probes);
+  check(wrongHuge.length === 0, `a drawing too wide to measure is looked up the same way${wrongHuge.length ? `: ${JSON.stringify(wrongHuge)}` : ""}`);
 }
 
 if (failed) {

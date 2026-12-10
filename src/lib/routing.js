@@ -6,7 +6,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import WORKER_CODE from "virtual:route-worker";
-import { createUsage, layoutKey, quickRoute, routeAll, wireOrder } from "./router.js";
+import { createUsage, layoutKey, priorLayout, quickRoute, routeAll, wireOrder } from "./router.js";
 
 /** How many routed layouts to keep, so an undo or a device put back is instant. */
 const KEEP_LAYOUTS = 8;
@@ -83,7 +83,7 @@ export function useWireRoutes(doc, paused) {
     // What we have on screen, as a starting point: wires whose turn comes
     // before the first change keep the route they already have, so adding a
     // wire costs one wire rather than the whole drawing.
-    const prior = routed.key ? { devices: routed.source.devices, wires: routed.source.wires, routes: routed.routes } : null;
+    const prior = priorLayout(routed);
     const finish = (routes, usage) => {
       if (id !== j.id) return; // a newer request replaced this one
       j.busy = false;
