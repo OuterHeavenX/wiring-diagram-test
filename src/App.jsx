@@ -4,8 +4,9 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import { flushSync } from "react-dom";
 import { BelowLabel, DeviceTerminals, DeviceView, WireStubs, WireView } from "./components/CanvasItems.jsx";
 import { Palette } from "./components/Palette.jsx";
-import { IconButton, MenuItem, Segmented } from "./components/ui.jsx";
+import { IconButton, MenuItem, Segmented, TapOnly } from "./components/ui.jsx";
 import { DEVICE_BY_TYPE } from "./devices/library.jsx";
+import { busStops, busWires } from "./lib/bus.js";
 import { EMPTY_DOC, WIRE_COLORS, colorAtEnd, hasTies, pinTies, uid } from "./lib/diagram.js";
 import { diagramFile, download, fileName, parseDiagramFile, svgMarkup, svgToPng } from "./lib/exporters.js";
 import { aimAt, distanceToPolyline, docBounds, nearestOnPolyline, pushOutOfDevices, terminalPoint } from "./lib/geometry.js";
@@ -435,13 +436,28 @@ export default function App() {
     finishWire({ wireUid, x: Math.round(q.x * 10) / 10, y: Math.round(q.y * 10) / 10 });
   };
 
+  /**
+   * A change that asks for what is already there is no change, and gets no undo
+   * step. Tapping the color, style or route a wire already has, or Bigger on a
+   * device already at full size, is easy to do by accident on a phone, and it
+   * used to cost an undo press that looked like it had done nothing.
+   */
+  const unchanged = (item, patch) => !!item && Object.keys(patch).every((k) => item[k] === patch[k]);
+
   const updateDevice = (deviceUid, patch, record = true) => {
+    const device = doc.devices.find((d) => d.uid === deviceUid);
+    if (unchanged(device, patch)) return;
     const next = { ...doc, devices: doc.devices.map((d) => (d.uid === deviceUid ? { ...d, ...patch } : d)) };
     dispatch(record ? { type: "commit", doc: next } : { type: "set", doc: next });
   };
   const updateWire = (wireUid, patch, record = true) => {
-    const next = { ...doc, wires: doc.wires.map((w) => (w.uid === wireUid ? { ...w, ...patch } : w)) };
-    dispatch(record ? { type: "commit", doc: next } : { type: "set", doc: next });
+    const selected = doc.wires.find((w) => w.uid === wireUid);
+    if (!unchanged(selected, patch)) {
+      const next = { ...doc, wires: doc.wires.map((w) => (w.uid === wireUid ? { ...w, ...patch } : w)) };
+      dispatch(record ? { type: "commit", doc: next } : { type: "set", doc: next });
+    }
+    // Still remembered for the next wire drawn, even when this one had it
+    // already: that is what the tap was asking for.
     setWireStyle((s) => ({ color: patch.color ?? s.color, style: patch.style ?? s.style, route: patch.route ?? s.route }));
   };
   // Typing in a label is one undo step, recorded when the field loses focus.
@@ -771,6 +787,28 @@ export default function App() {
     setMenu("none");
   };
 
+  // Wiring the Pelican bus. Nothing is drawn until this is tapped, and what it
+  // adds is one undo step of ordinary wires: movable, recolorable, deletable.
+  const wireUpBus = () => {
+    setMenu("none");
+    const added = busWires(doc, ["d"]);
+    if (added.length) {
+      commit({ ...doc, wires: [...doc.wires, ...added] });
+      setNotice({
+        kind: "info",
+        text: `Wired up the D bus — ${added.length} ${added.length === 1 ? "wire" : "wires"}. Undo takes it all back.`,
+      });
+      return;
+    }
+    setNotice({
+      kind: "info",
+      text:
+        busStops(doc, "d").length < 2 ?
+          "The D bus needs two or more Pelican devices on the drawing."
+        : "Every Pelican D terminal is already wired together.",
+    });
+  };
+
   // Exports need routes that match the drawing. If they aren't ready, say so —
   // and clear that message once an export does go through, so it isn't left on
   // screen contradicting a file that downloaded.
@@ -935,6 +973,7 @@ export default function App() {
                 <MenuItem label="Export diagram file" onClick={exportDiagram} />
                 <MenuItem label="Back up all diagrams" onClick={backupAll} />
                 <MenuItem label="Import diagram file…" onClick={() => fileInputRef.current?.click()} />
+                <MenuItem label="Wire up the D bus" onClick={wireUpBus} />
                 <MenuItem label={snap ? "Snap to grid: On" : "Snap to grid: Off"} onClick={() => setSnap(!snap)} />
                 <MenuItem label={grid ? "Grid: On" : "Grid: Off"} onClick={() => setGrid(!grid)} />
                 <MenuItem
@@ -1118,7 +1157,7 @@ export default function App() {
           )}
 
           {wiringFrom && (
-            <div className="absolute top-3 left-1/2 z-20 flex w-[min(94%,520px)] -translate-x-1/2 items-center gap-2 rounded-xl bg-[var(--surface)] px-3 py-2 text-sm shadow-xl">
+            <TapOnly className="absolute top-3 left-1/2 z-20 flex w-[min(94%,520px)] -translate-x-1/2 items-center gap-2 rounded-xl bg-[var(--surface)] px-3 py-2 text-sm shadow-xl">
               <span className="flex-1">
                 {fromName ? (
                   <>
@@ -1138,7 +1177,7 @@ export default function App() {
               >
                 Cancel
               </button>
-            </div>
+            </TapOnly>
           )}
 
           {currentId == null && (
@@ -1157,7 +1196,7 @@ export default function App() {
           )}
 
           {selDevice && !wiringFrom && (
-            <div className="absolute bottom-3 left-1/2 z-20 w-[min(96%,600px)] -translate-x-1/2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2 shadow-2xl">
+            <TapOnly className="absolute bottom-3 left-1/2 z-20 w-[min(96%,600px)] -translate-x-1/2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2 shadow-2xl">
               <div className="flex items-center gap-1.5">
                 <input
                   aria-label="Device label"
@@ -1195,11 +1234,11 @@ export default function App() {
               <p className="px-1 pt-1 text-xs text-[var(--dim)]">
                 Drag to move. Tap a glowing terminal point to start a wire — every point on the canvas will glow, then tap the second point to land it.
               </p>
-            </div>
+            </TapOnly>
           )}
 
           {selWire && !wiringFrom && (
-            <div className="absolute bottom-3 left-1/2 z-20 w-[min(96%,600px)] -translate-x-1/2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2 shadow-2xl">
+            <TapOnly className="absolute bottom-3 left-1/2 z-20 w-[min(96%,600px)] -translate-x-1/2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2 shadow-2xl">
               <div className="flex items-center gap-1.5">
                 <input
                   aria-label="Wire label"
@@ -1249,7 +1288,7 @@ export default function App() {
                   onChange={(v) => updateWire(selWire.uid, { route: v })}
                 />
               </div>
-            </div>
+            </TapOnly>
           )}
         </section>
       </div>

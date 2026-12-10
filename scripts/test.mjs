@@ -12,6 +12,7 @@ const entry = `
   export { pngScale, fileName, parseDiagramFile } from "./src/lib/exporters.js";
   export { TERMINAL_DOT, TERMINAL_REACH, aimAt, deviceBox, docBounds, insideBox, obstacleBoxes, segmentHitsBox, terminalPoint } from "./src/lib/geometry.js";
   export { historyReducer, initialHistory } from "./src/lib/history.js";
+  export { BUS_LINES, busStops, busTerminalId, busWires } from "./src/lib/bus.js";
   export { DEVICES, DEVICE_BY_TYPE } from "./src/devices/library.jsx";
   export * as store from "./src/lib/storage.js";
 `;
@@ -1156,6 +1157,109 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
     globalThis.clearTimeout = clock.clearTimeout;
   }
   hookLib.unmount();
+}
+
+// ---------- the Pelican bus ----------
+// What the menu command adds. The wires themselves are ordinary, so the risk
+// here is in which terminals get joined: a bus that misses a device is a job
+// that doesn't talk, and a second wire laid over one that's already there is
+// invisible on the drawing and wrong on the sheet.
+{
+  const pelican = lib.DEVICES.filter((d) => d.category === "Pelican");
+  const missing = pelican.filter((d) => !lib.busTerminalId(d, "d"));
+  check(pelican.length >= 8 && missing.length === 0, `every Pelican device has a D terminal (${pelican.length} devices) ${missing.map((d) => d.type).join(", ")}`);
+  const pearl = lib.DEVICE_BY_TYPE.get("pelican-pearl");
+  check(
+    lib.busTerminalId(pearl, "d") === "d-upper" && lib.busTerminalId(pearl, "r") === "r-upper" && lib.busTerminalId(pearl, "c") === "c-upper",
+    "the Pearl's bus terminals are the block at the upper right, not the middle one",
+  );
+  check(lib.busTerminalId(lib.DEVICE_BY_TYPE.get("thermostat"), "d") === null, "a device with no D is not on the bus");
+
+  const dev = (uid, type, x, y) => ({ uid, type, x, y, label: "", rotation: 0, scale: 1 });
+  const three = {
+    devices: [dev("zc", "zone-controller", 0, 0), dev("tc", "pelican-tc1", 900, 0), dev("pl", "pelican-pearl", 1800, 0)],
+    wires: [],
+  };
+  const ends = (w) => `${w.from.deviceUid}.${w.from.terminalId}->${w.to.deviceUid}.${w.to.terminalId}`;
+  const added = lib.busWires(three, ["d"]);
+  check(added.map(ends).join(" ") === "zc.d->tc.d tc.d->pl.d-upper", `the D bus is a run between the Pelican devices: ${added.map(ends).join(" ")}`);
+  check(
+    added.every((w) => w.color === lib.BUS_LINES[0].color && w.style === "solid" && w.route === "elbow" && w.label === ""),
+    "they are ordinary wires, in the D color",
+  );
+  check(new Set(added.map((w) => w.uid)).size === 2, "each new wire has its own uid");
+
+  // Every end names a terminal that is really there, which is what a route and
+  // an export need: one that isn't would leave a wire going nowhere.
+  const placed = { ...three, wires: added };
+  const lost = added.flatMap((w) => [w.from, w.to]).filter((e) => {
+    const d = placed.devices.find((x) => x.uid === e.deviceUid);
+    return !lib.terminalPoint(d, lib.DEVICE_BY_TYPE.get(d.type), e.terminalId);
+  });
+  check(lost.length === 0, "every end of a bus wire is a terminal that exists");
+  check(lib.routeAll(placed).routes.size === 2, "and the router draws them");
+
+  check(lib.busWires(placed, ["d"]).length === 0, "run twice, it adds nothing the second time");
+  check(lib.busWires({ ...three, devices: three.devices.slice(0, 1) }, ["d"]).length === 0, "one Pelican device on its own gets no wire");
+  check(lib.busWires({ devices: [], wires: [] }, ["d"]).length === 0, "an empty drawing gets no wire");
+
+  // Devices that aren't Pelican are left alone, wherever they sit.
+  const mixed = {
+    devices: [...three.devices, dev("th", "thermostat", 900, 400), dev("rl", "relay", 450, 400)],
+    wires: [],
+  };
+  const mixedAdded = lib.busWires(mixed, ["d"]);
+  check(
+    mixedAdded.length === 2 && !mixedAdded.flatMap((w) => [w.from.deviceUid, w.to.deviceUid]).some((u) => u === "th" || u === "rl"),
+    "a thermostat and a relay in the middle of it are not on the bus",
+  );
+
+  // A pair wired by hand is left as it is, and the rest of the run still joins
+  // up: two wires' worth of work becomes one.
+  const byHand = {
+    ...three,
+    wires: [wire("hand", { deviceUid: "zc", terminalId: "d" }, { deviceUid: "tc", terminalId: "d" })],
+  };
+  const afterHand = lib.busWires(byHand, ["d"]);
+  check(afterHand.length === 1 && ends(afterHand[0]) === "tc.d->pl.d-upper", `a pair already wired by hand is left alone: ${afterHand.map(ends).join(" ")}`);
+
+  // Wired the long way round: the two ends of the run are joined, the middle
+  // isn't. One wire closes it, and nothing is laid twice.
+  const roundabout = {
+    ...three,
+    wires: [wire("far", { deviceUid: "zc", terminalId: "d" }, { deviceUid: "pl", terminalId: "d-upper" })],
+  };
+  const afterRound = lib.busWires(roundabout, ["d"]);
+  check(afterRound.length === 1, `a run already closed at the far end only needs one more wire: ${afterRound.map(ends).join(" ")}`);
+  check(lib.busWires({ ...roundabout, wires: [...roundabout.wires, ...afterRound] }, ["d"]).length === 0, "and then nothing");
+
+  // A wire tied onto a bus wire carries the bus with it, so the command can see
+  // that the device at its far end is already on.
+  const tied = {
+    ...three,
+    wires: [
+      wire("t1", { deviceUid: "zc", terminalId: "d" }, { x: 600, y: 300 }),
+      wire("t2", { wireUid: "t1", x: 400, y: 200 }, { deviceUid: "tc", terminalId: "d" }),
+    ],
+  };
+  check(lib.busWires(tied, ["d"]).length === 1, "a device reached through a wire tied onto another is already on the bus");
+
+  // The run follows where the devices are, not the order they were placed in.
+  const shuffled = { ...three, devices: [three.devices[2], three.devices[0], three.devices[1]] };
+  check(lib.busWires(shuffled, ["d"]).map(ends).join(" ") === added.map(ends).join(" "), "the same drawing gives the same run whatever order the devices were placed in");
+
+  // All three lines: the same run, three times over, each in its own color.
+  const all = lib.busWires(three, ["d", "r", "c"]);
+  check(all.length === 6, `D, R and C together give three runs (${all.length} wires)`);
+  check(
+    all.map(ends).join(" ") === "zc.d->tc.d tc.d->pl.d-upper zc.r->tc.r tc.r->pl.r-upper zc.c->tc.c tc.c->pl.c-upper",
+    `each line runs between its own terminals: ${all.map(ends).join(" ")}`,
+  );
+  const byLine = new Map(lib.BUS_LINES.map((l) => [l.id, l.color]));
+  check(
+    all.every((w) => w.color === byLine.get(w.from.terminalId.split("-")[0])),
+    "and each run is in its line's color",
+  );
 }
 
 if (failed) {
