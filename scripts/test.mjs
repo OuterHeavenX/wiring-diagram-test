@@ -300,6 +300,27 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   check(lib.routeWork(edit((d) => d.wires.push(wire("w9", "x", "h1", "z", "y"))), prior) === 1, "drawing one more wire re-routes one wire");
   // One that joins two connections does change the drawing, and must say so.
   check(lib.routeWork(edit((d) => d.wires.push(wire("w9", "g", "g", "r", "coil-c"))), prior) > 1, "a wire joining two connections re-routes more");
+
+  // The other side of that rule. A note box, a filter, a duct and a ball valve
+  // have no terminals either, but wires go around them, so they are part of the
+  // layout and moving one has to re-route. Tempting as it is to decide what the
+  // router cares about by terminals alone, that would leave a wire bent around
+  // where a note box used to be.
+  const blockers = [...lib.DEVICE_BY_TYPE].filter(([, def]) => def.obstacle !== false && def.terminals.length === 0).map(([t]) => t);
+  check(blockers.length > 0 && blockers.every((t) => lib.routeWork(edit((d) => d.devices.push(dev("nb", t, 820, 640))), prior) === base.wires.length),
+    `a device with no terminals that wires go around still re-routes the drawing (${blockers.join(", ")})`);
+
+  // And the drawing it leaves behind must be the right one.
+  const onTheWire = (x, y) => lib.normalizeDoc({
+    devices: [dev("a", "transformer", 200, 400), dev("b", "relay", 1000, 400), dev("nb", "note-box", x, y, { label: "note" })],
+    wires: [wire("w1", "a", "r", "b", "24v")],
+  });
+  const before = onTheWire(820, 440);
+  const after = onTheWire(820, 1340);
+  const blocked = lib.routeAll(before);
+  const unblocked = lib.routeAll(after, { devices: before.devices, wires: before.wires, routes: blocked.routes });
+  check(blocked.routes.get("w1").d !== lib.routeAll(onTheWire(820, 1340)).routes.get("w1").d, "a note box on a wire bends it");
+  check(unblocked.routes.get("w1").d === lib.routeAll(after).routes.get("w1").d, "moving a note box off a wire straightens it again");
 }
 
 // A saved file can hold numbers no drawing should have - a width too big to
