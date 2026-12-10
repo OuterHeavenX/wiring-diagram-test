@@ -3,6 +3,7 @@
 
 import { memo } from "react";
 import { INK, MONO } from "../devices/shapes.jsx";
+import { TERMINAL_DOT } from "../lib/geometry.js";
 
 const HALO = "#fbfcfe";
 
@@ -131,7 +132,9 @@ export const DeviceTerminals = memo(function DeviceTerminals({ device, def, sele
         return (
           <g key={t.id}>
             <g className={isStart ? "terminal-start" : isTarget ? "terminal-target" : "terminal-point"} pointerEvents="none">
-              <circle className={lit ? "terminal-halo" : undefined} cx={t.x} cy={t.y} r={isStart ? 13 : isTarget ? 11 : 9} fill="#ffb020" opacity={lit ? undefined : 0.16} />
+              {/* At rest the dot is drawn exactly as wide as a press has to land
+                  to count as being on it, so the two can't drift apart. */}
+              <circle className={lit ? "terminal-halo" : undefined} cx={t.x} cy={t.y} r={isStart ? 13 : isTarget ? 11 : TERMINAL_DOT} fill="#ffb020" opacity={lit ? undefined : 0.16} />
               {lit && <circle cx={t.x} cy={t.y} r={isStart ? 10 : 8.5} fill="none" stroke="#e8590c" strokeWidth={2.4} />}
               <circle
                 cx={t.x}

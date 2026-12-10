@@ -60,7 +60,11 @@ export function useWireRoutes(doc, paused) {
   // drawing being edited is deliberately not kept here, so there is nothing to
   // pair the old routes with by mistake.
   const [routed, setRouted] = useState(() => ({ key: null, routes: new Map(), usage: createUsage(), prior: null }));
-  const job = useRef({ worker: null, busy: false, id: 0, waiters: [], timer: null });
+  // ready: these routes match the drawing. paused: a device is being held.
+  // Both are kept here as well as in the render, because a timer that fires
+  // between two renders has nothing else to read them from.
+  const job = useRef({ worker: null, busy: false, id: 0, waiters: [], timer: null, ready: false, paused: false });
+  job.current.paused = paused;
   // Layouts already worked out, oldest first. Undo, redo and putting a device
   // back where it was all return to a layout we have routed before.
   const done = useRef(new Map());
@@ -75,6 +79,15 @@ export function useWireRoutes(doc, paused) {
   useLayoutEffect(() => {
     const j = job.current;
     if (paused) return;
+    // An answer is in. Anyone waiting for it is let go a frame from now, once
+    // the drawing has been painted, so say so here too: a wait that looked in
+    // the gap between the two found nothing being worked out, and refused an
+    // export whose routes were already right there.
+    const land = (next) => {
+      j.ready = true;
+      remember(key, next);
+      setRouted({ key, ...next });
+    };
     if (routed.key === key) {
       // These routes already match the drawing (the move was undone, or the
       // device went back where it was). Anything still in flight is for a
@@ -88,8 +101,7 @@ export function useWireRoutes(doc, paused) {
     const already = done.current.get(key);
     if (already) {
       if (j.busy) stopWork(j);
-      remember(key, already);
-      setRouted({ key, ...already });
+      land(already);
       return;
     }
     // Whatever is in flight is for a drawing we have moved on from. Stop it
@@ -108,9 +120,7 @@ export function useWireRoutes(doc, paused) {
       j.busy = false;
       clearTimeout(j.timer);
       j.timer = null;
-      const next = { routes, usage, prior: layoutFrom(source, routes) };
-      remember(key, next);
-      setRouted({ key, ...next });
+      land({ routes, usage, prior: layoutFrom(source, routes) });
     };
     // Small diagrams are worked out right here, before the screen paints, so
     // they never flicker; anything heavier goes to the worker.
@@ -131,6 +141,14 @@ export function useWireRoutes(doc, paused) {
     // on screen to explain it - an export that never arrives, a drawing that
     // never settles - is worse than the pause this costs.
     const rescue = () => {
+      // Not while a device is held: routing the whole drawing here would stop
+      // the symbol following the finger, which on a phone reads as the app
+      // having frozen. Look again shortly instead - and letting go starts a
+      // fresh job anyway, which clears this watch.
+      if (j.paused) {
+        watch(FIRST_WORD);
+        return;
+      }
       dropWorker(j);
       const r = routeAll(source, prior);
       finish(r.routes, r.usage);
@@ -173,6 +191,7 @@ export function useWireRoutes(doc, paused) {
   const routes = useMemo(() => (routed.key === key ? routed.routes : interimRoutes(doc, routed.prior)), [routed, doc, key]);
 
   const ready = routed.key === key;
+  job.current.ready = ready;
   /** Resolves true once the routes match the drawing. Gives up after `ms` only
    *  if nothing is being worked out: a big panel can route for minutes, and
    *  refusing it would be worse than the wait. */
@@ -185,8 +204,12 @@ export function useWireRoutes(doc, paused) {
         resolve(true);
       };
       const giveUpUnlessBusy = () => {
-        if (job.current.busy) {
-          timer = setTimeout(giveUpUnlessBusy, ms); // still routing: keep waiting
+        // Still routing, or an answer already in and not yet handed on: keep
+        // waiting. Without the second, an export asked for in that gap was
+        // refused with "still working out the wire routes" while the drawing on
+        // screen was finished, and no file was written.
+        if (job.current.busy || job.current.ready) {
+          timer = setTimeout(giveUpUnlessBusy, ms);
           return;
         }
         const list = job.current.waiters;

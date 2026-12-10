@@ -10,7 +10,8 @@ const entry = `
   export * from "./src/lib/diagram.js";
   export { distanceToPolyline, nearestOnPolyline } from "./src/lib/geometry.js";
   export { pngScale, fileName, parseDiagramFile } from "./src/lib/exporters.js";
-  export { TERMINAL_REACH, docBounds, nearestTerminal, obstacleBoxes, segmentHitsBox, terminalPoint } from "./src/lib/geometry.js";
+  export { TERMINAL_DOT, TERMINAL_REACH, aimAt, deviceBox, docBounds, insideBox, obstacleBoxes, segmentHitsBox, terminalPoint } from "./src/lib/geometry.js";
+  export { historyReducer, initialHistory } from "./src/lib/history.js";
   export { DEVICES, DEVICE_BY_TYPE } from "./src/devices/library.jsx";
   export * as store from "./src/lib/storage.js";
 `;
@@ -663,26 +664,85 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   // units from a's first one, well inside a finger.
   const b = place("b", aDot.x + 6 - bDotAtOrigin.x, aDot.y - bDotAtOrigin.y);
   const both = [a, b];
-  const onA = lib.nearestTerminal(both, aDot);
+  const onA = lib.aimAt(both, aDot);
   check(
-    onA && onA.deviceUid === "a" && onA.terminalId === ids[0],
+    onA?.kind === "terminal" && onA.deviceUid === "a" && onA.terminalId === ids[0],
     "a tap dead centre on one device's dot takes that dot, not the device drawn over it",
   );
-  const nearerB = lib.nearestTerminal(both, { x: aDot.x + 4, y: aDot.y });
-  check(nearerB && nearerB.deviceUid === "b" && nearerB.terminalId === ids[1], "and a tap nearer the other dot takes that one");
-  check(lib.nearestTerminal(both, { x: 40000, y: 40000 }) === null, "a tap nowhere near a terminal takes none");
+  const nearerB = lib.aimAt(both, { x: aDot.x + 4, y: aDot.y });
+  check(nearerB?.deviceUid === "b" && nearerB.terminalId === ids[1], "and a tap nearer the other dot takes that one");
+  check(lib.aimAt(both, { x: 40000, y: 40000 }) === null, "a tap nowhere near a device or a dot takes neither");
   // Straight out from the dot, away from the body, so no other dot is nearer.
   const out = (d, scale) => {
     const dev = place("s", 0, 0, scale);
     const q = lib.terminalPoint(dev, relay, ids[0]);
     const len = Math.hypot(q.x, q.y) || 1;
-    return lib.nearestTerminal([dev], { x: q.x + (q.x / len) * d, y: q.y + (q.y / len) * d });
+    return lib.aimAt([dev], { x: q.x + (q.x / len) * d, y: q.y + (q.y / len) * d });
   };
   check(
     out(lib.TERMINAL_REACH - 2, 1)?.terminalId === ids[0] && out(lib.TERMINAL_REACH + 4, 1) === null,
     `a tap within ${lib.TERMINAL_REACH} of a dot counts and one past it does not`,
   );
   check(out(6, 0.25) === null && out(3, 0.25)?.terminalId === ids[0], "and a device drawn small has a smaller dot to hit");
+
+  // The reach a dot is given must not be taken out of the device drawn over
+  // it. Duplicate lands the copy thirty units down and across, on top of the
+  // original: pressing the copy's own body picked up the original instead, and
+  // the saved file recorded the original in a place nobody had put it.
+  const orig = place("a", 400, 400);
+  const copy = place("b", 430, 430);
+  const pair = [orig, copy];
+  const press = lib.aimAt(pair, { x: 455, y: 445 });
+  check(press?.kind === "device" && press.deviceUid === "b", "a press on the copy's body picks up the copy, not the original beneath it");
+  // The other half of the same rule: where a dot of the original is painted
+  // inside the copy's box, a tap aimed at it is still that dot's. That is what
+  // the layer of terminals above every device was for.
+  const underDot = lib.terminalPoint(orig, relay, "no");
+  const onUnderDot = lib.aimAt(pair, underDot);
+  check(
+    lib.insideBox(underDot, lib.deviceBox(copy, relay), 0) && onUnderDot?.deviceUid === "a" && onUnderDot.terminalId === "no",
+    "but a dot of the original painted inside the copy's box still takes a tap aimed at it",
+  );
+  const box = lib.deviceBox(copy, relay);
+  const wrong = [];
+  const counts = { copy: 0, copyDot: 0, origDot: 0 };
+  for (let x = Math.ceil(box.left); x <= box.right; x += 3)
+    for (let y = Math.ceil(box.top); y <= box.bottom; y += 3) {
+      const at = { x, y };
+      const got = lib.aimAt(pair, at);
+      if (got?.kind === "device" && got.deviceUid === "b") counts.copy++;
+      else if (got?.kind === "terminal" && got.deviceUid === "b") counts.copyDot++;
+      else if (got?.kind === "terminal") {
+        const q = lib.terminalPoint(orig, relay, got.terminalId);
+        if (Math.hypot(q.x - x, q.y - y) <= lib.TERMINAL_DOT) counts.origDot++;
+        else wrong.push([x, y, "a dot of the original it is not on"]);
+      } else wrong.push([x, y, got ? `a drag of ${got.deviceUid}` : "nothing at all"]);
+    }
+  check(
+    wrong.length === 0,
+    `every press inside the copy's box belongs to the copy, or to a dot of the original's painted there${wrong.length ? `: ${JSON.stringify(wrong.slice(0, 4))}` : ` (${counts.copy} the copy, ${counts.copyDot} its dots, ${counts.origDot} on the original's dots)`}`,
+  );
+}
+
+// Two changes that each waited before they landed. Both are built from the
+// drawing as it is when they land: tap the trash on one device and then on
+// another while the first is still waiting for the wire routes, and a change
+// built from a drawing read before the wait put the first device back - on
+// screen and in the saved file, with nothing said.
+{
+  const twoDevices = { devices: [{ uid: "p" }, { uid: "q" }], wires: [] };
+  // Guarded the way deleteSelection guards it: a change that finds its device
+  // already gone hands back the drawing untouched.
+  const drop = (uid) => (d) => (d.devices.some((v) => v.uid === uid) ? { ...d, devices: d.devices.filter((v) => v.uid !== uid) } : d);
+  let st = lib.initialHistory(twoDevices);
+  st = lib.historyReducer(st, { type: "commit", update: drop("p") });
+  st = lib.historyReducer(st, { type: "commit", update: drop("q") });
+  check(st.doc.devices.length === 0, `two changes that each waited both land (${st.doc.devices.length} device(s) left of 2)`);
+  check(st.past.length === 2 && st.past[1].devices.length === 1, "each gets its own undo step, back through what the other did");
+  const repeat = lib.historyReducer(st, { type: "commit", update: drop("q") });
+  check(repeat === st, "a change that finds its work already done records nothing, so Undo doesn't go dead");
+  const plain = lib.historyReducer(lib.initialHistory(twoDevices), { type: "commit", doc: { devices: [], wires: [] } });
+  check(plain.doc.devices.length === 0 && plain.past.length === 1, "a change given outright still works");
 }
 
 // Word from the worker that it is still alive. Its thread is inside routeAll
@@ -1003,6 +1063,13 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   globalThis.setTimeout = (fn, ms) => timers.set((ticket += 1), { fn, ms }) && ticket;
   globalThis.clearTimeout = (id) => timers.delete(id);
   const armed = (ms) => [...timers.values()].filter((t) => t.ms === ms).length;
+  /** Fire the timer set for `ms`. Spent either way, as it would be in a browser. */
+  const fire = (ms) => {
+    const found = [...timers.entries()].find(([, t]) => t.ms === ms);
+    if (!found) throw new Error(`nothing is waiting ${ms}ms`);
+    timers.delete(found[0]);
+    found[1].fn();
+  };
   try {
     const dead = panel(2300);
     out = draw(dead);
@@ -1016,7 +1083,7 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
     check(armed(hookLib.FIRST_WORD) === 0 && armed(hookLib.QUIET) === 1, "and the watch is set again, for as long as one wire may take");
 
     // Then it goes quiet. The page does the work itself rather than wait.
-    [...timers.values()].find((t) => t.ms === hookLib.QUIET).fn();
+    fire(hookLib.QUIET);
     out = draw(dead);
     const mine = lib.routeAll(job.doc, job.prior);
     const same = dead.wires.filter((w) => out.routes.get(w.uid)?.d === mine.routes.get(w.uid)?.d).length;
@@ -1038,6 +1105,52 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
     answer(late);
     out = draw(settled);
     check(out.ready === true && mid === 1 && timers.size === 0, "nothing is left watching a job the worker answered either");
+
+    // An answer that has arrived is handed to whoever is waiting a frame
+    // later, so the drawing is painted before an export reads it off the
+    // screen. A wait must not give up in that gap: nothing is being worked out
+    // at that instant, though the answer is already in, and the export was
+    // refused with "still working out the wire routes" while the finished
+    // drawing sat on screen.
+    const frame = { fns: [], raf: globalThis.requestAnimationFrame };
+    globalThis.requestAnimationFrame = (fn) => frame.fns.push(fn);
+    try {
+      const gap = panel(2700);
+      out = draw(gap);
+      let given = "nothing";
+      const asked = out.whenReady(10_000).then((v) => (given = v));
+      answer(posted());
+      fire(10_000);
+      await null;
+      check(given === "nothing", "a wait is not refused in the moment between the answer arriving and being handed on");
+      out = draw(gap);
+      frame.fns.splice(0).forEach((fn) => fn());
+      await asked;
+      check(given === true && out.ready === true, "and it is handed the finished routes a frame later, as it should be");
+    } finally {
+      globalThis.requestAnimationFrame = frame.raf;
+    }
+
+    // A worker gone quiet is taken over by the page - but not while a device is
+    // being held. Routing a whole panel on the spot with the finger down stops
+    // the symbol following it, which reads as the app having frozen. The watch
+    // is set again instead, and letting go starts a fresh job anyway.
+    const heldDoc = panel(2900);
+    out = draw(heldDoc);
+    const held = workers.at(-1);
+    const quiet = posted();
+    held.onmessage({ data: { id: quiet.id, done: 1, total: 8 } });
+    out = draw(heldDoc, true);
+    fire(hookLib.QUIET);
+    out = draw(heldDoc, true);
+    check(out.ready === false && held.stopped === false, "a quiet worker is not taken over while a device is being held");
+    check(armed(hookLib.FIRST_WORD) === 1, "the watch is set again instead, to look once more in a moment");
+    const sofarHeld = jobs();
+    out = draw(heldDoc);
+    check(held.stopped === true && jobs() === sofarHeld + 1, "and letting go of the device starts the work again");
+    answer(posted());
+    out = draw(heldDoc);
+    check(out.ready === true && timers.size === 0, "nothing is left watching once that answer arrives");
   } finally {
     globalThis.setTimeout = clock.setTimeout;
     globalThis.clearTimeout = clock.clearTimeout;

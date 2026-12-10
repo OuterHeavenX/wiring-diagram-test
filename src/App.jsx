@@ -1,13 +1,14 @@
 // The editor: header/menu, canvas, selection panels and palette.
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { BelowLabel, DeviceTerminals, DeviceView, WireStubs, WireView } from "./components/CanvasItems.jsx";
 import { Palette } from "./components/Palette.jsx";
 import { IconButton, MenuItem, Segmented } from "./components/ui.jsx";
 import { DEVICE_BY_TYPE } from "./devices/library.jsx";
 import { EMPTY_DOC, WIRE_COLORS, colorAtEnd, hasTies, pinTies, uid } from "./lib/diagram.js";
 import { diagramFile, download, fileName, parseDiagramFile, svgMarkup, svgToPng } from "./lib/exporters.js";
-import { distanceToPolyline, docBounds, nearestOnPolyline, nearestTerminal, pushOutOfDevices, terminalPoint } from "./lib/geometry.js";
+import { aimAt, distanceToPolyline, docBounds, nearestOnPolyline, pushOutOfDevices, terminalPoint } from "./lib/geometry.js";
 import { historyReducer, initialHistory } from "./lib/history.js";
 import { junctionPoints, routeWire } from "./lib/router.js";
 import { useWireRoutes } from "./lib/routing.js";
@@ -297,7 +298,10 @@ export default function App() {
     });
 
   // ---------- editing ----------
-  const commit = useCallback((next) => dispatch({ type: "commit", doc: next }), []);
+  // Pass a function to build the change from the drawing as it is when it
+  // lands, rather than from one read earlier - the only safe way from a
+  // callback that has waited for anything.
+  const commit = useCallback((next) => dispatch(typeof next === "function" ? { type: "commit", update: next } : { type: "commit", doc: next }), []);
   const snapTo = (v) => (snap ? Math.round(v / 10) * 10 : v);
   const toWorld = (clientX, clientY) => {
     const r = svgRef.current?.getBoundingClientRect();
@@ -321,21 +325,40 @@ export default function App() {
   // seconds after a device moves the paths on screen are rough ones, and the
   // position taken from those is wrong by about a hundred units, in the saved
   // file. So wait for the real routes, but only where a tie is actually at
-  // stake: with none, nothing is written and nothing is worth waiting for. If
-  // the wait gives up, delete anyway - a drawing that won't let go of a wire
-  // would be worse than an end in the wrong place.
+  // stake: with none, nothing is written and nothing is worth waiting for.
+  //
+  // What happens after that wait has to be careful twice over. The change is
+  // built from the drawing as it is when it lands, because a second delete
+  // tapped during the wait arrives in the same moment as this one and a
+  // snapshot taken beforehand would put back what the other removed. And it is
+  // flushed to the screen before this returns, because an export asked for
+  // during the same wait reads the drawing off the screen, and would have put
+  // the deleted device in the file.
   const deleteSelection = useCallback(async () => {
     const sel = selection;
     if (!sel) return;
-    if (hasTies(latest.current.doc.wires) && !latest.current.routesReady) await latest.current.whenReady();
-    const d = latest.current.doc;
-    const stillThere = sel.kind === "device" ? d.devices.some((x) => x.uid === sel.uid) : d.wires.some((w) => w.uid === sel.uid);
-    if (!stillThere) return; // deleted already while we waited
+    const needsRoutes = hasTies(latest.current.doc.wires) && !latest.current.routesReady;
+    const settled = needsRoutes ? await latest.current.whenReady() : true;
     const drawn = latest.current.routes;
-    if (sel.kind === "device")
-      commit({ devices: d.devices.filter((x) => x.uid !== sel.uid), wires: pinTies(d.wires.filter((w) => !touches(w, sel.uid)), drawn) });
-    else commit({ ...d, wires: pinTies(d.wires.filter((w) => w.uid !== sel.uid), drawn) });
-    setSelection(null);
+    const before = latest.current.doc;
+    flushSync(() => {
+      commit((d) => {
+        const stillThere = sel.kind === "device" ? d.devices.some((x) => x.uid === sel.uid) : d.wires.some((w) => w.uid === sel.uid);
+        if (!stillThere) return d; // deleted already while we waited
+        if (sel.kind === "device")
+          return { ...d, devices: d.devices.filter((x) => x.uid !== sel.uid), wires: pinTies(d.wires.filter((w) => !touches(w, sel.uid)), drawn) };
+        return { ...d, wires: pinTies(d.wires.filter((w) => w.uid !== sel.uid), drawn) };
+      });
+      setSelection(null);
+    });
+    // Deleted anyway - a drawing that won't let go of a wire would be worse
+    // than an end in the wrong place - but say so, rather than leave a wire
+    // sitting somewhere nobody chose.
+    if (!settled && latest.current.doc !== before)
+      setNotice({
+        kind: "error",
+        text: "The wire routes hadn't settled, so a wire tied onto that one may have been left out of place. Check it, or undo and try again.",
+      });
   }, [selection, commit]);
 
   useEffect(() => {
@@ -667,10 +690,15 @@ export default function App() {
       return;
     }
     if (pointers.current.size >= 2) return; // second finger of a pinch
-    // The dot nearest the finger, not the one whose turn it was to be drawn
-    // last: with two devices close together, that one took taps aimed at the
-    // other's dot. Carries the device too, so sliding off a terminal drags it.
-    press(e, "terminal", nearestTerminal(latest.current.doc.devices, toWorld(e.clientX, e.clientY)) ?? { deviceUid, terminalId });
+    // Every dot's tap ring reaches past the dot and over its neighbours, so ask
+    // what the finger is really on rather than take the ring at its word: the
+    // dot it landed on, or the device drawn there. Without this a press on the
+    // device you can see picked up the one underneath it - a copy placed beside
+    // its original moved the original - and taps aimed dead centre at a dot
+    // went to whichever device happened to be drawn last.
+    const aim = aimAt(latest.current.doc.devices, toWorld(e.clientX, e.clientY));
+    if (aim?.kind === "device") press(e, "device", { deviceUid: aim.deviceUid });
+    else press(e, "terminal", aim ? { deviceUid: aim.deviceUid, terminalId: aim.terminalId } : { deviceUid, terminalId });
   };
   handlers.current.wireDown = (e, wireUid) => {
     e.stopPropagation();
@@ -707,9 +735,15 @@ export default function App() {
       setNotice({ kind: "error", text: "Couldn't save this diagram, so it's still open. Use Export to keep a copy." });
       return;
     }
-    const fresh = store.readLibrary().diagrams.find((x) => x.id === d.id);
-    if (fresh) openDiagram(fresh);
-    else showError(new Error("That diagram no longer exists."));
+    // Reading can fail (a browser blocking storage, saved data that won't
+    // parse) and this runs from a tap, where a thrown error blanks the screen.
+    try {
+      const fresh = store.readLibrary().diagrams.find((x) => x.id === d.id);
+      if (fresh) openDiagram(fresh);
+      else showError(new Error("That diagram no longer exists."));
+    } catch (err) {
+      showError(err);
+    }
   };
 
   const deleteCurrent = () => {
@@ -740,8 +774,16 @@ export default function App() {
   // Exports need routes that match the drawing. If they aren't ready, say so —
   // and clear that message once an export does go through, so it isn't left on
   // screen contradicting a file that downloaded.
+  //
+  // Asked again if the drawing changes while we wait: a delete waiting for the
+  // same routes lands in that moment, and the routes that were finished were
+  // its drawing's, not this one's. Written then, the file had the right
+  // devices on a rough path. A few goes, then give up rather than chase a
+  // drawing that keeps moving.
   const waitForRoutes = async () => {
-    if (await whenReady()) {
+    for (let go = 0; go < 4; go++) {
+      if (!(await latest.current.whenReady())) break;
+      if (!latest.current.routesReady) continue;
       setNotice((n) => (n?.fromExport ? null : n));
       return true;
     }

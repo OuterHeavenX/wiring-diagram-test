@@ -1,6 +1,6 @@
 {
   "name": "wiring-diagram-app",
-  "version": "2.5.11",
+  "version": "2.5.12",
   "private": true,
   "description": "Standalone HVAC wiring-diagram drawing app. Builds to one self-contained index.html.",
   "type": "module",
