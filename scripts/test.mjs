@@ -12,7 +12,7 @@ const entry = `
   export { pngScale, fileName, parseDiagramFile } from "./src/lib/exporters.js";
   export { TERMINAL_DOT, TERMINAL_REACH, aimAt, deviceBox, docBounds, insideBox, obstacleBoxes, segmentHitsBox, terminalPoint } from "./src/lib/geometry.js";
   export { historyReducer, initialHistory } from "./src/lib/history.js";
-  export { BUS_LINES, busStops, busTerminalId, busWires } from "./src/lib/bus.js";
+  export { BUS_LINES, busStops, busTerminalId, busTerminalIds, busWires } from "./src/lib/bus.js";
   export { DEVICES, DEVICE_BY_TYPE } from "./src/devices/library.jsx";
   export * as store from "./src/lib/storage.js";
 `;
@@ -1232,6 +1232,25 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   const afterRound = lib.busWires(roundabout, ["d"]);
   check(afterRound.length === 1, `a run already closed at the far end only needs one more wire: ${afterRound.map(ends).join(" ")}`);
   check(lib.busWires({ ...roundabout, wires: [...roundabout.wires, ...afterRound] }, ["d"]).length === 0, "and then nothing");
+
+  // The Pearl carries each line on more than one block, and they are the same
+  // point: a run landed on its middle D is already on the bus.
+  check(lib.busTerminalIds(pearl, "d").join(",") === "d-upper,d-middle", `the Pearl's D terminals: ${lib.busTerminalIds(pearl, "d").join(",")}`);
+  check(lib.busTerminalIds(lib.DEVICE_BY_TYPE.get("pelican-tc1"), "d").join(",") === "d", "a device with one D has one");
+  const middle = {
+    ...three,
+    wires: [wire("mid", { deviceUid: "tc", terminalId: "d" }, { deviceUid: "pl", terminalId: "d-middle" })],
+  };
+  const afterMiddle = lib.busWires(middle, ["d"]);
+  check(
+    afterMiddle.length === 1 && ends(afterMiddle[0]) === "zc.d->tc.d",
+    `a Pearl wired by hand at its middle D is not wired a second time at its upper one: ${afterMiddle.map(ends).join(" ")}`,
+  );
+  const bothPearls = {
+    devices: [dev("p1", "pelican-pearl", 0, 0), dev("p2", "pelican-pearl", 1200, 0)],
+    wires: [wire("mm", { deviceUid: "p1", terminalId: "d-middle" }, { deviceUid: "p2", terminalId: "d-middle" })],
+  };
+  check(lib.busWires(bothPearls, ["d"]).length === 0, "two Pearls already run middle to middle get no second run");
 
   // A wire tied onto a bus wire carries the bus with it, so the command can see
   // that the device at its far end is already on.

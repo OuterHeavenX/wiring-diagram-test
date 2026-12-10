@@ -75,8 +75,10 @@ export default function App() {
   const [menu, setMenu] = useState("none"); // "none" | "menu" | "open"
   const [saveStatus, setSaveStatus] = useState("saved"); // "saved" | "saving" | "error"
   const [notice, setNotice] = useState(boot.warning ? { kind: "error", text: boot.warning } : null);
-  const [confirmClear, setConfirmClear] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  // When each was armed, or 0. A time, not a flag: two taps in the same place
+  // are one gesture, and must not be able to clear or delete anything.
+  const [confirmClear, setConfirmClear] = useState(0);
+  const [confirmDelete, setConfirmDelete] = useState(0);
   const [view, setView] = useState({ x: 30, y: 30, k: 1 });
   const [size, setSize] = useState({ w: 800, h: 600 });
   const [sized, setSized] = useState(false);
@@ -92,6 +94,13 @@ export default function App() {
   const labelBefore = useRef(null);
   const latest = useRef({});
   latest.current = { doc, name, currentId, view, wiringFrom, snap };
+
+  /**
+   * True once a "tap again" has been on screen long enough to be read. Two taps
+   * at one point land about 60-300ms apart; a person who has read the words
+   * takes longer, and nothing here is urgent.
+   */
+  const armed = (at) => at > 0 && Date.now() - at >= 500;
 
   const showError = useCallback((err) => setNotice({ kind: "error", text: err instanceof Error ? err.message : String(err) }), []);
   const refreshList = useCallback((lib) => setDiagrams(store.sortedDiagrams(lib ?? store.readLibrary())), []);
@@ -767,8 +776,8 @@ export default function App() {
 
   const deleteCurrent = () => {
     if (currentId == null) return;
-    if (!confirmDelete) {
-      setConfirmDelete(true);
+    if (!armed(confirmDelete)) {
+      setConfirmDelete(Date.now());
       return;
     }
     try {
@@ -786,7 +795,7 @@ export default function App() {
     } catch (err) {
       showError(err);
     }
-    setConfirmDelete(false);
+    setConfirmDelete(0);
     setMenu("none");
   };
 
@@ -949,8 +958,8 @@ export default function App() {
             className={toolBtn}
             onClick={() => {
               setMenu(menu === "menu" ? "none" : "menu");
-              setConfirmClear(false);
-              setConfirmDelete(false);
+              setConfirmClear(0);
+              setConfirmDelete(0);
             }}
           >
             ⋯
@@ -967,7 +976,7 @@ export default function App() {
         )}
 
         {menu !== "none" && (
-          <div className="absolute top-full right-2 z-40 mt-1 w-72 max-w-[92vw] rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2 shadow-2xl">
+          <TapOnly key={menu} className="absolute top-full right-2 z-40 mt-1 w-72 max-w-[92vw] rounded-xl border border-[var(--border)] bg-[var(--surface)] p-2 shadow-2xl">
             {menu === "menu" ? (
               <div className="flex flex-col">
                 <MenuItem label="New diagram" onClick={newDiagram} />
@@ -985,13 +994,13 @@ export default function App() {
                   label={confirmClear ? "Tap again to clear everything" : "Clear canvas"}
                   danger={confirmClear}
                   onClick={() => {
-                    if (!confirmClear) {
-                      setConfirmClear(true);
+                    if (!armed(confirmClear)) {
+                      setConfirmClear(Date.now());
                       return;
                     }
                     commit(EMPTY_DOC);
                     setSelection(null);
-                    setConfirmClear(false);
+                    setConfirmClear(0);
                     setMenu("none");
                   }}
                 />
@@ -1045,7 +1054,7 @@ export default function App() {
                 <MenuItem label="＋ New diagram" onClick={newDiagram} />
               </div>
             )}
-          </div>
+          </TapOnly>
         )}
         <input ref={fileInputRef} type="file" accept=".json,application/json" className="hidden" onChange={importFile} />
       </header>
@@ -1304,9 +1313,9 @@ export default function App() {
           <span aria-hidden="true">{paletteOpen ? "▾" : "▴"}</span>
         </button>
         {paletteOpen && (
-          <div className="h-[34dvh]">
+          <TapOnly className="h-[34dvh]">
             <Palette onAdd={addDevice} />
-          </div>
+          </TapOnly>
         )}
       </div>
     </div>

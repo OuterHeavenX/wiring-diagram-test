@@ -1,35 +1,61 @@
 // Small shared buttons.
 
-import { useRef } from "react";
-
-/** How long a press on a panel keeps it open to the click that follows. */
-const PRESS_GOOD_FOR_MS = 2000;
+import { useEffect, useRef } from "react";
 
 /**
- * A panel that only acts on a tap that started on it.
+ * How long after a panel appears a second tap at the same spot is read as part
+ * of the gesture that opened it. Two taps of one double tap land 60-300ms
+ * apart.
+ */
+const SETTLE_MS = 500;
+
+/** The clock the browser timestamps events with. */
+const now = () => (typeof performance === "undefined" ? Date.now() : performance.now());
+
+/**
+ * A panel that acts only on taps meant for it.
  *
- * The touch that opens one of these panels is followed, a moment later, by the
- * browser's own click at the same point - and if the panel has appeared under
- * the finger by then, that click lands on whatever button is now there. One tap
- * on a device could rotate it, resize it, or delete it outright. A click with no
- * press of its own on the panel is that stray one and is dropped; a click from
- * the keyboard, which reports no clicks of its own (detail 0), is not.
+ * Tapping a device or opening a menu puts one of these under the finger, and
+ * two things then land on whatever button has appeared there. One is the
+ * browser's own click at the end of that same touch: it carries no press of its
+ * own on the panel, so it is dropped (this is what deleted a device on one tap
+ * in v2.5.12, and what otherwise drops a caret into a field nobody aimed at,
+ * where a later Enter would fire it). The other is the second tap of a double
+ * tap, which does have a press of its own and is only told apart by the browser
+ * counting it as the second click of one gesture - at the same spot, within a
+ * moment of the panel appearing. A tap somewhere else counts as the first click
+ * of its own gesture and goes through, so a quick deliberate tap on a menu item
+ * still works. After the panel has been on screen a moment, everything works
+ * normally: a press held as long as you like, and a button tapped twice over.
+ * A click from the keyboard reports no press at all (detail 0) and is always
+ * let through.
  */
 export function TapOnly({ children, ...rest }) {
-  const pressedAt = useRef(0);
+  const openedAt = useRef(0);
+  const pressed = useRef(false);
+  useEffect(() => {
+    openedAt.current = now();
+  }, []);
+  const settling = () => now() - openedAt.current < SETTLE_MS;
+  const drop = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  };
   return (
     <div
       {...rest}
-      onPointerDownCapture={(e) => {
-        pressedAt.current = e.timeStamp;
+      onPointerDownCapture={() => {
+        pressed.current = true;
+      }}
+      onMouseDownCapture={(e) => {
+        // The browser aims this at whatever is under the finger now, which is
+        // how focus lands on a button the owner never pressed.
+        if (!pressed.current || (settling() && e.detail > 1)) drop(e);
       }}
       onClickCapture={(e) => {
-        const mine = e.detail === 0 || (pressedAt.current > 0 && e.timeStamp - pressedAt.current < PRESS_GOOD_FOR_MS);
-        pressedAt.current = 0;
-        if (!mine) {
-          e.preventDefault();
-          e.stopPropagation();
-        }
+        const mine = e.detail === 0 || (pressed.current && !(settling() && e.detail > 1));
+        pressed.current = false;
+        if (!mine) drop(e);
       }}
     >
       {children}

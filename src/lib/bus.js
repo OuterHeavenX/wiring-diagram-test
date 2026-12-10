@@ -23,6 +23,10 @@ export const BUS_LINES = [
  * has more than one block: the one at the upper right (`d-upper`, `c-upper`,
  * `r-upper`) is the one the bus runs to.
  */
+export function busTerminalIds(def, line) {
+  return def.terminals.map((t) => t.id).filter((id) => id === line || id.startsWith(`${line}-`));
+}
+
 export function busTerminalId(def, line) {
   const ids = new Set(def.terminals.map((t) => t.id));
   if (ids.has(line)) return line;
@@ -123,6 +127,17 @@ export function busWires(doc, lines = ["d"]) {
   const added = [];
   for (const line of BUS_LINES) {
     if (!lines.includes(line.id)) continue;
+    // One device's own terminals for a line are one point. The Pearl carries D,
+    // C and R on more than one block, and a run already landed on its middle
+    // block is on the bus: without this, the command ran a second wire to the
+    // upper block beside the one the owner had drawn.
+    for (const d of doc.devices) {
+      const def = DEVICE_BY_TYPE.get(d.type);
+      if (!def || def.category !== "Pelican") continue;
+      const ids = busTerminalIds(def, line.id);
+      for (let i = 1; i < ids.length; i++)
+        net.join({ deviceUid: d.uid, terminalId: ids[0] }, { deviceUid: d.uid, terminalId: ids[i] });
+    }
     const run = busStops(doc, line.id);
     for (let i = 1; i < run.length; i++) {
       const a = run[i - 1];
