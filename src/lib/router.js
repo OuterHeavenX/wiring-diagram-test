@@ -112,6 +112,18 @@ export function wireOrder(wires) {
 }
 
 /**
+ * How much room a wire tries to leave around a device, widest first: each rung
+ * is tried in turn until one gets the wire through. Exported so that a check
+ * can ask what the first rung is instead of repeating the number.
+ */
+export const CLEARANCES = [36, 24, 14, 7, 3];
+
+/** How wide a bucket is, before a spread-out drawing stretches it. */
+const BUCKET = 64;
+/** Most buckets along one side, so a sprawling drawing can't blow up memory. */
+const BUCKETS_MAX = 128;
+
+/**
  * A coarse bucket grid over things that have an extent (wire segments, device
  * boxes), so the search can ask "what is near here?" instead of walking the
  * whole drawing for every step it considers.
@@ -120,11 +132,11 @@ export function wireOrder(wires) {
  * step, so the answers are the same as looking at everything -- and because
  * hits come back in the order the items were placed, the arithmetic is too.
  * Exported so the checks can hold it to the whole-list scan it replaced.
+ *
+ * Both the extents put in and the rectangles asked about must give their lowest
+ * corner first, as indexBoxes already requires: a rectangle handed over the
+ * other way round is empty, and this answers for the empty one.
  */
-const BUCKET = 64;
-/** Most buckets along one side, so a sprawling drawing can't blow up memory. */
-const BUCKETS_MAX = 128;
-
 export function bucketIndex(n, extentAt) {
   const ext = new Float64Array(n * 4);
   let minX = Infinity;
@@ -165,11 +177,14 @@ export function bucketIndex(n, extentAt) {
   // A corrupt saved file can carry a coordinate that isn't a number. It
   // compares false against everything, so the whole-list scan this index
   // replaced counted such an item as near whatever it was asked about, and
-  // counted everything as near such a question. Both halves of the index have
-  // to go on saying that, or it answers a different question from its own
-  // filter below: a side of the span that isn't a number opens to the whole
-  // grid, so an item like that goes in every bucket and a query like that
-  // looks in every bucket.
+  // counted everything as near such a question. The index has to go on saying
+  // that, or it answers a different question from its own filter below. The
+  // upper halves are what do that work: an edge that isn't a number reaches to
+  // the last bucket instead of stopping short. The lower two only spell out
+  // what `cell` already answers for such a value, and are kept beside them so
+  // that the pair for each axis reads as one rule. Note it is each edge on its
+  // own: a span with one bad side still starts, or stops, where its good side
+  // says - only a span bad at both ends covers every bucket.
   const loX = (x) => (x === x ? cell(x, minX, cols - 1) : 0);
   const hiX = (x) => (x === x ? cell(x, minX, cols - 1) : cols - 1);
   const loY = (y) => (y === y ? cell(y, minY, rows - 1) : 0);
@@ -546,7 +561,7 @@ export function routeWire(from, to, devices, route, usage, net, routes) {
     if (clear) return result(simplePath(A.point, B.point, "curve", A.dir, B.dir).d, pts, A.point, B.point);
   }
 
-  for (const clearance of [36, 24, 14, 7, 3]) {
+  for (const clearance of CLEARANCES) {
     const boxes = obstacleBoxes(devices, clearance);
     const start = exitPoint(A, devices, clearance);
     const goal = exitPoint(B, devices, clearance);
@@ -718,16 +733,21 @@ export function routeAll(doc, prior) {
 }
 
 /**
- * Where the next route starts from: the drawing the routes on screen were
- * worked out from, together with those routes. It has to be the devices and
- * wires they came from, not the ones being drawn now - pair the new drawing
- * with the old routes and every wire looks as though it had already been
- * routed, so nothing moves and the drawing goes stale. Taking only what the
- * last result holds is what makes that mistake impossible to write.
+ * Where the next route starts from: a drawing, together with the routes just
+ * worked out for it. Built at the moment those routes arrive, so the drawing
+ * kept is the one they belong to and nothing later has to work out which that
+ * was. It has to be that drawing and not the one being edited now - pair a new
+ * drawing with old routes and every wire looks as though it had already been
+ * routed, so nothing moves and the drawing goes stale, which on a phone reads
+ * as the symbol following your finger while its wires stay behind.
+ *
+ * Holding it this way leaves the app with no drawing to confuse it with, rather
+ * than making the mistake unwriteable: an earlier version of this comment
+ * claimed the latter, which was never true. What rules it out is that the
+ * checks run the hook and watch the wires move.
  */
-export function priorLayout(routed) {
-  if (!routed || !routed.key) return null;
-  return { devices: routed.source.devices, wires: routed.source.wires, routes: routed.routes };
+export function layoutFrom(doc, routes) {
+  return { devices: doc.devices, wires: doc.wires, routes };
 }
 
 /**

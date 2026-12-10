@@ -1,7 +1,7 @@
 // Service worker: lets the app open with no signal (basements, roofs).
 // Generated into /sw.js by `npm run build`; the build id changes every build,
 // which makes phones pick up the new version.
-const CACHE = "wiring-diagram-178cf3e99889";
+const CACHE = "wiring-diagram-79fd794bbe3b";
 const FILES = ["./", "./index.html", "./manifest.webmanifest", "./icons/icon-192.png", "./icons/icon-512.png", "./icons/apple-touch-icon.png"];
 
 self.addEventListener("install", (event) => {

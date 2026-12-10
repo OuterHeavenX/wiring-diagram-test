@@ -24,6 +24,39 @@ const out = await esbuild.build({
 });
 const lib = await import("data:text/javascript;base64," + Buffer.from(out.outputFiles[0].text).toString("base64"));
 
+// useWireRoutes is a React hook, so it gets a bundle of its own, built against
+// the stand-in in scripts/hookRuntime.mjs - small enough to drive by hand, so
+// the checks can run the hook instead of reading its file as text. The worker's
+// code is embedded in the page by the build; here the bundle is handed an empty
+// string for it and a stand-in Worker, so a check can see exactly what the
+// worker was given and answer when it chooses.
+const hookOut = await esbuild.build({
+  stdin: {
+    contents: `
+      export { useWireRoutes } from "./src/lib/routing.js";
+      export { render, unmount } from "./scripts/hookRuntime.mjs";
+    `,
+    resolveDir: root,
+    loader: "js",
+  },
+  bundle: true,
+  write: false,
+  format: "esm",
+  platform: "node",
+  logLevel: "warning",
+  plugins: [
+    {
+      name: "stand-ins",
+      setup(b) {
+        b.onResolve({ filter: /^react$/ }, () => ({ path: join(root, "scripts/hookRuntime.mjs") }));
+        b.onResolve({ filter: /^virtual:route-worker$/ }, () => ({ path: "route-worker", namespace: "stand-in" }));
+        b.onLoad({ filter: /.*/, namespace: "stand-in" }, () => ({ contents: "", loader: "text" }));
+      },
+    },
+  ],
+});
+const hookLib = await import("data:text/javascript;base64," + Buffer.from(hookOut.outputFiles[0].text).toString("base64"));
+
 let failed = 0;
 const check = (ok, msg) => {
   console.log(`${ok ? "ok  " : "FAIL"} ${msg}`);
@@ -199,6 +232,12 @@ check(lib.layoutKey(sample) === lib.layoutKey({ ...sample, wires: sample.wires.m
 // Exports.
 check(lib.fileName("Unit 3/4: RTU #2", "svg") === "Unit 34 RTU 2.svg", "file names are made safe");
 check(lib.pngScale(1000, 1000) === 2 && lib.pngScale(6000, 6000) * 6000 * lib.pngScale(6000, 6000) * 6000 <= 16_000_001, "PNG size stays within phone limits");
+// A square diagram is held back by the total number of pixels long before
+// either side gets long, so it says nothing about the limit on one side. A long
+// thin panel - a single run of rooftop units - is the other way round.
+const longSide = (w, h) => Math.max(w, h) * lib.pngScale(w, h);
+check(longSide(20000, 100) <= 8193 && longSide(100, 20000) <= 8193,
+  `neither side of a long thin panel's PNG runs past the limit (${Math.round(longSide(20000, 100))} across, ${Math.round(longSide(100, 20000))} down)`);
 check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").length === 1, "bare diagram JSON imports");
 
 // Routing an edit must give the same answer as routing from scratch. The fast
@@ -248,22 +287,16 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   // drawing being edited instead of the one the routes came from would make
   // every wire look as if it had been routed already, and a dragged device
   // would leave all its wires behind.
-  const held = { key: lib.layoutKey(base), source: base, routes: first.routes, usage: first.usage };
-  const prior = lib.priorLayout(held);
+  const prior = lib.layoutFrom(base, first.routes);
   check(
     prior.devices === base.devices && prior.wires === base.wires && prior.routes === first.routes,
     "the next route starts from the drawing the routes on screen came from",
   );
-  check(lib.priorLayout(null) === null && lib.priorLayout({ key: null, source: base, routes: first.routes }) === null, "with nothing routed yet it starts from nothing");
-  // useWireRoutes is a React hook and can't be run here, so the file is read
-  // instead - but for a rule rather than for the shape of a line. Reaching into
-  // the held result for the drawing the routes came from is the one mistake
-  // that matters, and priorLayout is the only thing allowed to do it; both the
-  // real routes and the ones drawn while they are worked out go through it, and
-  // both are checked here. If this ever fails, the fix is to go through
-  // priorLayout, not to widen the rule.
-  const hook = await readFile(join(root, "src/lib/routing.js"), "utf8");
-  check(/priorLayout\(routed\)/.test(hook) && !/routed\s*\.\s*source/.test(hook), "the app only reads the routes' own drawing through priorLayout");
+  // The hook that uses all this is run for real at the end of this file, which
+  // is what covers the mistake of starting a route from the drawing being
+  // edited rather than the one the routes came from. A text rule used to stand
+  // in for that, and was walked around by rewriting one line without using
+  // either word it looked for.
   // The same kind of rule for the canvas, which can't be rendered here either.
   // A junction dot is the only mark that says two wires are joined rather than
   // crossing, and the dots are worked out from whatever routes are on screen -
@@ -273,7 +306,10 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   // it came from, and an export made with a finger still down is right in every
   // way except that every tee in it reads as a crossing. If this fails, gate the
   // dots on the routes being ready, not on whether anything is being dragged.
-  const app = await readFile(join(root, "src/App.jsx"), "utf8");
+  // Falling back to "" rather than throwing: a file renamed should fail this
+  // one check and no more. Unguarded, it ended the run where it stood and left
+  // every check after it silently unexecuted - 34 of them, when measured.
+  const app = await readFile(join(root, "src/App.jsx"), "utf8").catch(() => "");
   const gate = /\bshowJunctions = ([^;\n]+);/.exec(app);
   check(!!gate && /\broutesReady\b/.test(gate[1]), `the junction dots come back as soon as the routes are real (${gate ? gate[1] : "no gate found"})`);
   const edits = {
@@ -335,7 +371,7 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
 
   // Chained, so each result becomes the next edit's starting point.
   let chain = base;
-  let chained = lib.priorLayout(held);
+  let chained = lib.layoutFrom(base, first.routes);
   const drifted = [];
   for (const [name, fn] of Object.entries(edits)) {
     const next = lib.normalizeDoc(JSON.parse(JSON.stringify(chain)));
@@ -350,7 +386,7 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
     });
     if (!same) drifted.push(name);
     chain = doc;
-    chained = lib.priorLayout({ key: lib.layoutKey(doc), source: doc, routes: step.routes, usage: step.usage });
+    chained = lib.layoutFrom(doc, step.routes);
   }
   check(drifted.length === 0, `edits chained one after another stay exact${drifted.length ? `: ${drifted.join(", ")}` : ""}`);
 
@@ -448,7 +484,7 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   const atStart = tied(500, 448);
   const slid = tied(800, 448);
   const startRoutes = lib.routeAll(atStart);
-  const fromPrior = lib.priorLayout({ key: lib.layoutKey(atStart), source: atStart, routes: startRoutes.routes });
+  const fromPrior = lib.layoutFrom(atStart, startRoutes.routes);
   const slidStep = lib.routeAll(slid, fromPrior);
   const slidFresh = lib.routeAll(slid);
   check(startRoutes.routes.get("s").d !== slidFresh.routes.get("s").d, "sliding where a wire starts moves it");
@@ -509,9 +545,13 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   // And the same thing the other way up. A box can be inside out on one axis
   // only - tall enough to survive the clearance it is grown by, narrow enough
   // not to - so a drawing that catches the mistake left to right says nothing
-  // about top to bottom. This fuse is turned and shrunk until exactly that
-  // happens; the check below says so, so that it keeps its point if the
-  // clearances ever change.
+  // about top to bottom. This fuse is turned a quarter turn and mirrored (a
+  // shade over size, not under), which leaves a box about 46 across and 96 tall
+  // against the widest clearance of 36: wide enough to turn itself inside out
+  // side to side, not tall enough to do it top to bottom. The check below says
+  // so of the one device this route runs from, and reads the clearance from the
+  // router rather than repeating it, so that it keeps its point - rather than
+  // quietly losing it - if the clearances ever change.
   const flippedInY = lib.normalizeDoc({
     devices: [
       { uid: "d0", type: "smoke-detector", x: 530, y: 640, label: "", rotation: 270, scale: -1.35 },
@@ -520,8 +560,10 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
     ],
     wires: [{ uid: "w1", from: { deviceUid: "d1", terminalId: "a" }, to: { deviceUid: "d0", terminalId: "alarm" }, color: "#c92a2a", style: "solid", route: "straight", label: "" }],
   });
-  const oneAxis = lib.obstacleBoxes(flippedInY.devices, 36).some((b) => b.top > b.bottom && b.left < b.right);
-  check(oneAxis, "a device can be inside out top to bottom while it is the right way round side to side");
+  const pad = lib.CLEARANCES[0];
+  const fuseBox = lib.obstacleBoxes(flippedInY.devices, pad).find((b) => b.uid === "d1");
+  const oneAxis = !!fuseBox && fuseBox.top > fuseBox.bottom && fuseBox.left < fuseBox.right;
+  check(oneAxis, `the device this route runs from is inside out top to bottom while it is the right way round side to side (at the widest clearance, ${pad})`);
   const wasY = "382,337.794 382,289.794 536,289.794 536,675.1 584,675.1";
   const nowY = lib.routeAll(flippedInY).routes.get("w1").points.map((q) => `${q.x},${q.y}`).join(" ");
   check(nowY === wasY, `a device inside out top to bottom is seen too${nowY === wasY ? "" : `\n     expected ${wasY}\n     got      ${nowY}`}`);
@@ -572,15 +614,168 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
     [-1e309, -1e309, 1e309, 1e309],
     [0, 0, 8000, 8000],
   ];
+  // JSON writes NaN and both infinities as `null`, and this block's whole
+  // subject is coordinates that aren't numbers, so say which one it was.
+  const plainly = (k, v) => (typeof v === "number" && !Number.isFinite(v) ? String(v) : v);
   const wrong = agrees(spread, probes);
-  check(wrong.length === 0, `the quick lookup finds what the whole-list scan would (${probes.length} questions)${wrong.length ? `: ${JSON.stringify(wrong)}` : ""}`);
+  check(wrong.length === 0, `the quick lookup finds what the whole-list scan would (${probes.length} questions)${wrong.length ? `: ${JSON.stringify(wrong, plainly)}` : ""}`);
   // And a drawing too wide to measure, where the whole grid collapses to one
   // bucket: that is the whole-list scan again, so it must answer like one. The
   // last item is a device scaled past what a number can hold, so its edges are
   // at infinity - and the width of the drawing it is in isn't a number at all.
   const huge = [...spread, [-1e308, -1e308, -1e308, -1e308], [1e308, 1e308, 1e308, 1e308], [-Infinity, -Infinity, Infinity, Infinity]];
   const wrongHuge = agrees(huge, probes);
-  check(wrongHuge.length === 0, `a drawing too wide to measure is looked up the same way${wrongHuge.length ? `: ${JSON.stringify(wrongHuge)}` : ""}`);
+  check(wrongHuge.length === 0, `a drawing too wide to measure is looked up the same way${wrongHuge.length ? `: ${JSON.stringify(wrongHuge, plainly)}` : ""}`);
+}
+
+// The routing hook, run for real. It is the one layer where a single line can
+// put a wrong drawing on the screen and in the exported file with nothing to
+// show for it: which layout is served from the store, what starting point the
+// router is handed, whether a drawing is routed while a device is held, whether
+// a late answer for a drawing we have moved on from is thrown away. None of
+// that is visible to a check that reads the file, so the hook is built against
+// a stand-in for React (scripts/hookRuntime.mjs) and driven here.
+{
+  const workers = [];
+  globalThis.URL.createObjectURL ??= () => "blob:stand-in";
+  globalThis.requestAnimationFrame ??= (fn) => fn();
+  globalThis.Worker = class {
+    constructor() {
+      this.sent = [];
+      this.stopped = false;
+      workers.push(this);
+    }
+    postMessage(m) {
+      this.sent.push(m);
+    }
+    terminate() {
+      this.stopped = true;
+    }
+  };
+
+  const dev = (uid, type, x, y, extra = {}) => ({ uid, type, x, y, label: "", rotation: 0, scale: 1, ...extra });
+  const wire = (uid, a, at, b, bt, extra = {}) => ({
+    uid, from: { deviceUid: a, terminalId: at }, to: { deviceUid: b, terminalId: bt },
+    color: "#d92b2b", style: "solid", route: "elbow", label: "", ...extra,
+  });
+  /** One panel, with the relay wherever we put it. Eight wires, so it goes to
+   *  the worker rather than being worked out on the spot. */
+  const panel = (relayX) => lib.normalizeDoc({
+    devices: [
+      dev("x", "transformer", 200, 900, { scale: 1.4 }),
+      dev("z", "zone-controller", 900, 300),
+      dev("r", "relay", relayX, 980, { rotation: 90 }),
+      dev("t", "pelican-ta1", 1500, 600, { scale: 1.2 }),
+      dev("g", "ground", 240, 1400),
+      dev("n", "text-label", 700, 120),
+    ],
+    wires: [
+      wire("w1", "x", "r", "z", "r"),
+      wire("w2", "x", "c", "z", "c", { color: "#22262b" }),
+      wire("w3", "z", "r", "t", "r"),
+      wire("w4", "z", "c", "t", "c", { color: "#22262b" }),
+      wire("w5", "x", "c", "g", "g", { color: "#22262b" }),
+      wire("w6", "z", "g", "r", "24v", { color: "#1e9e4a", route: "curve" }),
+      wire("w7", "x", "r", "r", "coil-c", { route: "straight" }),
+      { uid: "w8", from: { deviceUid: "t", terminalId: "d" }, to: { wireUid: "w1", x: 820, y: 620 }, color: "#d92b2b", style: "solid", route: "elbow", label: "" },
+    ],
+  });
+  const draw = (doc, held = false) => hookLib.render(() => hookLib.useWireRoutes(doc, held));
+  const posted = () => workers.at(-1)?.sent.at(-1) ?? null;
+  const jobs = () => workers.reduce((n, w) => n + w.sent.length, 0);
+  /** Answer a job the way the worker would have. */
+  const answer = (job) => {
+    const { routes, usage } = lib.routeAll(job.doc, job.prior);
+    workers.at(-1).onmessage({ data: { id: job.id, routes, usage } });
+  };
+
+  const home = panel(1100);
+  const nudged = panel(1250);
+  const further = panel(1400);
+
+  let out = draw(home);
+  check(out.ready === false && jobs() === 1, "a drawing is sent off to be routed, and isn't called finished until it comes back");
+  check(posted().prior === null, "the first drawing of all is routed from nothing");
+  check(out.routes.size === home.wires.length, `every wire has something to draw in the meantime (${out.routes.size} of ${home.wires.length})`);
+  answer(posted());
+  out = draw(home);
+  const stable = out.routes;
+  check(out.ready === true && stable.size === home.wires.length, "what comes back is what goes on screen");
+
+  // Move one device. The starting point the router is handed has to be the
+  // drawing those routes were worked out from, not the one now being drawn.
+  out = draw(nudged);
+  const moveJob = posted();
+  check(
+    !!moveJob.prior && moveJob.prior.devices === home.devices && moveJob.prior.wires === home.wires && moveJob.prior.routes === stable,
+    "a moved device is routed from the drawing the routes on screen came from",
+  );
+
+  // The same starting point decides what is on screen until the answer comes.
+  // Measure against the drawing being drawn now instead and nothing looks
+  // moved, so every wire is left behind: on the phone the symbol follows your
+  // finger with its wires still hanging at the old spot.
+  const onR = new Set(nudged.wires.filter((w) => w.from.deviceUid === "r" || w.to.deviceUid === "r").map((w) => w.uid));
+  const kept = nudged.wires.filter((w) => !onR.has(w.uid) && out.routes.get(w.uid) === stable.get(w.uid)).length;
+  const redrawn = [...onR].filter((u) => out.routes.get(u) && out.routes.get(u) !== stable.get(u)).length;
+  check(
+    onR.size > 0 && redrawn === onR.size && kept === nudged.wires.length - onR.size,
+    `while the answer is awaited the wires on the device that moved are redrawn and the rest are left alone (${redrawn} of ${onR.size} redrawn, ${kept} kept)`,
+  );
+
+  // Put it back where it was. That layout has been routed before, so it comes
+  // straight back out of the store rather than being worked out again.
+  answer(posted());
+  out = draw(nudged);
+  check(out.ready === true, "the moved drawing settles too");
+  const sofar = jobs();
+  out = draw(home);
+  check(out.ready === true && out.routes === stable && jobs() === sofar, "a drawing routed before comes back from the store, not from the router");
+
+  // Work for a drawing we have moved on from is stopped rather than left
+  // running, and its answer is thrown away if it arrives anyway: it would
+  // otherwise replace good routes with another drawing's, and nothing would
+  // ever ask for the good ones again.
+  out = draw(further);
+  const abandoned = posted();
+  out = draw(home);
+  check(workers.at(-1).stopped === true, "work for a drawing we have moved on from is stopped");
+  answer(abandoned);
+  out = draw(home);
+  check(out.ready === true && out.routes === stable, "an answer for a drawing we have moved on from is thrown away");
+
+  // Two drawings in a row, the first still out being routed: the first one's
+  // work is stopped rather than left to finish ahead of the second, which would
+  // make the one you are waiting for queue behind one you no longer want.
+  const fresh = panel(1550);
+  out = draw(fresh);
+  const overtaken = workers.at(-1);
+  check(overtaken.sent.length === 1 && overtaken.stopped === false, "a drawing never seen before is sent off to the worker");
+  out = draw(panel(1700));
+  check(
+    overtaken.stopped === true && workers.at(-1) !== overtaken && jobs() === sofar + 3,
+    "a drawing overtaken before it is finished has its work stopped, not left to queue ahead of the next one",
+  );
+  answer(posted());
+
+  // Nothing is routed while a device is being held. That is what keeps a drag
+  // smooth on a big panel, and it is a rule in the project's own notes.
+  const beforeDrag = jobs();
+  out = draw(further, true);
+  check(jobs() === beforeDrag && out.ready === false, "a drawing isn't routed while a device is being dragged");
+  out = draw(further);
+  check(jobs() === beforeDrag + 1, "it is routed as soon as the device is let go");
+
+  // An export waits for the finished routes rather than writing out the rough
+  // ones, and is let go the moment they arrive.
+  let handed = null;
+  const waiting = out.whenReady(10_000).then((v) => (handed = v));
+  check(handed === null && out.ready === false, "an export asked for before the routes are finished waits");
+  answer(posted());
+  out = draw(further);
+  await waiting;
+  check(handed === true && out.ready === true, "and is handed them as soon as they arrive");
+  hookLib.unmount();
 }
 
 if (failed) {

@@ -6,7 +6,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import WORKER_CODE from "virtual:route-worker";
-import { createUsage, interimRoutes, layoutKey, priorLayout, routeAll } from "./router.js";
+import { createUsage, interimRoutes, layoutFrom, layoutKey, routeAll } from "./router.js";
 
 /** How many routed layouts to keep, so an undo or a device put back is instant. */
 const KEEP_LAYOUTS = 8;
@@ -28,7 +28,12 @@ function startWorker() {
  */
 export function useWireRoutes(doc, paused) {
   const key = layoutKey(doc);
-  const [routed, setRouted] = useState(() => ({ key: null, routes: new Map(), usage: createUsage(), source: { devices: [], wires: [] } }));
+  // What is held between renders: the routes, the usage they imply, and the
+  // starting point the next route works from - which is those routes together
+  // with the drawing they were worked out from, built when they arrived. The
+  // drawing being edited is deliberately not kept here, so there is nothing to
+  // pair the old routes with by mistake.
+  const [routed, setRouted] = useState(() => ({ key: null, routes: new Map(), usage: createUsage(), prior: null }));
   const job = useRef({ worker: null, busy: false, id: 0, waiters: [] });
   // Layouts already worked out, oldest first. Undo, redo and putting a device
   // back where it was all return to a layout we have routed before.
@@ -76,12 +81,13 @@ export function useWireRoutes(doc, paused) {
     // What we have on screen, as a starting point: wires whose turn comes
     // before the first change keep the route they already have, so adding a
     // wire costs one wire rather than the whole drawing.
-    const prior = priorLayout(routed);
+    const prior = routed.prior;
     const finish = (routes, usage) => {
       if (id !== j.id) return; // a newer request replaced this one
       j.busy = false;
-      remember(key, { routes, usage, source });
-      setRouted({ key, routes, usage, source });
+      const next = { routes, usage, prior: layoutFrom(source, routes) };
+      remember(key, next);
+      setRouted({ key, ...next });
     };
     // Small diagrams are worked out right here, before the screen paints, so
     // they never flicker; anything heavier goes to the worker.
@@ -127,10 +133,10 @@ export function useWireRoutes(doc, paused) {
     if (w.length) requestAnimationFrame(() => w.forEach((fn) => fn()));
   }, [routed, key]);
 
-  // Same starting point as the router gets, so neither can be handed the wrong
-  // drawing. Worked out here rather than in the worker: it has to be on screen
-  // this frame.
-  const routes = useMemo(() => (routed.key === key ? routed.routes : interimRoutes(doc, priorLayout(routed))), [routed, doc, key]);
+  // Same starting point as the router gets - the one held above, so neither can
+  // be handed the wrong drawing. Worked out here rather than in the worker: it
+  // has to be on screen this frame.
+  const routes = useMemo(() => (routed.key === key ? routed.routes : interimRoutes(doc, routed.prior)), [routed, doc, key]);
 
   const ready = routed.key === key;
   /** Resolves true once the routes match the drawing. Gives up after `ms` only
