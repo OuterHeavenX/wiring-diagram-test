@@ -6,17 +6,10 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import WORKER_CODE from "virtual:route-worker";
-import { createUsage, layoutKey, priorLayout, quickRoute, routeAll, wireOrder } from "./router.js";
+import { createUsage, interimRoutes, layoutKey, priorLayout, routeAll } from "./router.js";
 
 /** How many routed layouts to keep, so an undo or a device put back is instant. */
 const KEEP_LAYOUTS = 8;
-
-const sameEnd = (a, b) =>
-  "deviceUid" in a
-    ? "deviceUid" in b && a.deviceUid === b.deviceUid && a.terminalId === b.terminalId
-    : !("deviceUid" in b) && a.wireUid === b.wireUid && a.x === b.x && a.y === b.y;
-
-const sameSpot = (a, b) => a && b && a.type === b.type && a.x === b.x && a.y === b.y && a.rotation === b.rotation && a.scale === b.scale;
 
 /** Starts a worker from the bundled code; null if the browser won't allow it. */
 function startWorker() {
@@ -134,29 +127,10 @@ export function useWireRoutes(doc, paused) {
     if (w.length) requestAnimationFrame(() => w.forEach((fn) => fn()));
   }, [routed, key]);
 
-  const routes = useMemo(() => {
-    if (routed.key === key) return routed.routes;
-    const before = new Map(routed.source.devices.map((d) => [d.uid, d]));
-    const now = new Map(doc.devices.map((d) => [d.uid, d]));
-    const oldWires = new Map(routed.source.wires.map((w) => [w.uid, w]));
-    const map = new Map();
-    const redrawn = new Set();
-    // A tied end moves with its host wire; a terminal end with its device.
-    const still = (end) =>
-      "wireUid" in end ? !redrawn.has(end.wireUid) : !("deviceUid" in end) || sameSpot(before.get(end.deviceUid), now.get(end.deviceUid));
-    for (const w of wireOrder(doc.wires)) {
-      const prev = routed.routes.get(w.uid);
-      const old = oldWires.get(w.uid);
-      if (prev && old && old.route === w.route && sameEnd(old.from, w.from) && sameEnd(old.to, w.to) && still(w.from) && still(w.to)) {
-        map.set(w.uid, prev);
-      } else {
-        redrawn.add(w.uid);
-        const q = quickRoute(w.from, w.to, doc.devices, w.route, map);
-        if (q) map.set(w.uid, q);
-      }
-    }
-    return map;
-  }, [routed, doc, key]);
+  // Same starting point as the router gets, so neither can be handed the wrong
+  // drawing. Worked out here rather than in the worker: it has to be on screen
+  // this frame.
+  const routes = useMemo(() => (routed.key === key ? routed.routes : interimRoutes(doc, priorLayout(routed))), [routed, doc, key]);
 
   const ready = routed.key === key;
   /** Resolves true once the routes match the drawing. Gives up after `ms` only

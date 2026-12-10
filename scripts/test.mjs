@@ -255,12 +255,15 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
     "the next route starts from the drawing the routes on screen came from",
   );
   check(lib.priorLayout(null) === null && lib.priorLayout({ key: null, source: base, routes: first.routes }) === null, "with nothing routed yet it starts from nothing");
-  // useWireRoutes is a React hook and can't be run here, so the one line that
-  // hands the starting point to the router is read instead. Everything else
-  // about the fast path is checked through priorLayout above; this is only to
-  // make sure the app still goes through it.
+  // useWireRoutes is a React hook and can't be run here, so the file is read
+  // instead - but for a rule rather than for the shape of a line. Reaching into
+  // the held result for the drawing the routes came from is the one mistake
+  // that matters, and priorLayout is the only thing allowed to do it; both the
+  // real routes and the ones drawn while they are worked out go through it, and
+  // both are checked here. If this ever fails, the fix is to go through
+  // priorLayout, not to widen the rule.
   const hook = await readFile(join(root, "src/lib/routing.js"), "utf8");
-  check(/=\s*priorLayout\(routed\)/.test(hook), "the app starts its next route from priorLayout");
+  check(/priorLayout\(routed\)/.test(hook) && !/routed\s*\.\s*source/.test(hook), "the app only reads the routes' own drawing through priorLayout");
   const edits = {
     "add a wire": (d) => d.wires.push(wire("w9", "g", "g", "r", "coil-c", { color: "#1e9e4a" })),
     "delete the last wire": (d) => d.wires.pop(),
@@ -275,6 +278,7 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
     "relabel a wire": (d) => (d.wires[1].label = "C"),
     "dash a wire": (d) => (d.wires[1].style = "dashed"),
     "move a device": (d) => (d.devices[1].x += 80),
+    "nudge a device": (d) => (d.devices[1].x += 3),
     "turn a device": (d) => (d.devices[2].rotation = 180),
     "resize a device": (d) => (d.devices[3].scale = 0.8),
     "add a device": (d) => d.devices.push(dev("q", "relay", 1700, 1200)),
@@ -298,11 +302,24 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   // all. Checking that it stays the same for a label is only half the rule.
   const baseShot = snap(base, null);
   const unkeyed = [];
+  let swept = 0;
   for (const [name, fn] of Object.entries(edits)) {
     const next = edit(fn);
-    if (snap(next, null) !== baseShot && lib.layoutKey(next) === lib.layoutKey(base)) unkeyed.push(name);
+    if (snap(next, null) === baseShot) continue;
+    swept++;
+    if (lib.layoutKey(next) === lib.layoutKey(base)) unkeyed.push(name);
   }
-  check(unkeyed.length === 0, `an edit that moves a wire changes the drawing's key${unkeyed.length ? `: ${unkeyed.join(", ")}` : ""}`);
+  check(unkeyed.length === 0 && swept > 10, `an edit that moves a wire changes the drawing's key (${swept} of ${Object.keys(edits).length} edits move one)${unkeyed.length ? `: ${unkeyed.join(", ")}` : ""}`);
+
+  // The key also has to tell two different drawings apart, not just notice a
+  // change: it is the name a routed layout is filed under, and the routes in it
+  // are filed by wire. Draw a wire, delete it, draw it again - same wires in
+  // the same places, new name for one of them - and a key that left the names
+  // out would hand back the old layout, in which the new wire has no route at
+  // all, so it would never appear.
+  const drawn = edit((d) => d.wires.push(wire("w9", "x", "h1", "z", "y")));
+  const redrawn = edit((d) => d.wires.push(wire("w10", "x", "h1", "z", "y")));
+  check(lib.layoutKey(drawn) !== lib.layoutKey(redrawn), "the same wire drawn again is a different drawing");
 
   // Chained, so each result becomes the next edit's starting point.
   let chain = base;
@@ -355,6 +372,33 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   const unblocked = lib.routeAll(after, { devices: before.devices, wires: before.wires, routes: blocked.routes });
   check(blocked.routes.get("w1").d !== lib.routeAll(onTheWire(820, 1340)).routes.get("w1").d, "a note box on a wire bends it");
   check(unblocked.routes.get("w1").d === lib.routeAll(after).routes.get("w1").d, "moving a note box off a wire straightens it again");
+
+  // What the canvas shows while the real routes are still being worked out. The
+  // wires on the device under your finger have to follow it there and then; the
+  // rest must not move, or the whole drawing would jump about as you drag. This
+  // is the same mistake as above in its other half: measure against the drawing
+  // being dragged instead of the one the routes came from and nothing looks
+  // moved, so every wire stays where it was until the router answers.
+  const nothingYet = lib.interimRoutes(base, null);
+  check(base.wires.every((w) => nothingYet.get(w.uid)), "with nothing routed yet every wire still gets something to draw");
+  const dragged = edit((d) => (d.devices[1].x += 80));
+  const midDrag = lib.interimRoutes(dragged, prior);
+  const touches = (w, uid) => w.from.deviceUid === uid || w.to.deviceUid === uid;
+  const onIt = dragged.wires.filter((w) => touches(w, "z"));
+  const elsewhere = dragged.wires.filter((w) => !touches(w, "z") && !("wireUid" in w.from) && !("wireUid" in w.to));
+  check(onIt.length > 0 && onIt.every((w) => midDrag.get(w.uid) && midDrag.get(w.uid) !== prior.routes.get(w.uid)), `a wire on the device being dragged follows it at once (${onIt.length} wires)`);
+  check(elsewhere.length > 0 && elsewhere.every((w) => midDrag.get(w.uid) === prior.routes.get(w.uid)), `a wire nowhere near it keeps the route it has (${elsewhere.length} wires)`);
+  // A wire tied to one that has been redrawn has to be redrawn with it.
+  const tieHost = lib.interimRoutes(edit((d) => (d.devices[0].y += 60)), prior);
+  check(tieHost.get("w8") !== prior.routes.get("w8"), "a wire tied to one that moved is redrawn too");
+  // And a wire you have changed yourself, rather than one a device dragged
+  // along: its old route has to be compared with the wire it was, not with the
+  // wire it now is, or changing it would leave the old path on screen until the
+  // router caught up.
+  const curved = lib.interimRoutes(edit((d) => (d.wires[0].route = "curve")), prior);
+  check(curved.get("w1") !== prior.routes.get("w1"), "a wire whose route style you changed is drawn again at once");
+  const movedEnd = lib.interimRoutes(edit((d) => (d.wires[7].to = { wireUid: "w1", x: 430, y: 1015 })), prior);
+  check(movedEnd.get("w8") !== prior.routes.get("w8"), "a wire whose end you moved is drawn again at once");
 
   // A wire can start on another wire as well as end on one. Sliding such a
   // start along its host moves the wire, and the connection it belongs to is

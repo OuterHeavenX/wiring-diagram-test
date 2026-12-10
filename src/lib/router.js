@@ -640,17 +640,14 @@ const affectsRouting = (d) => {
   return !!def && (def.obstacle !== false || def.terminals.length > 0);
 };
 
+/** The same device, still where it was? (Not which device - that's the uid.) */
+const sameSpot = (a, b) => !!a && !!b && a.type === b.type && a.x === b.x && a.y === b.y && a.rotation === b.rotation && a.scale === b.scale;
+
 /** Same devices, in the same order, in the same places? */
 const sameDevices = (a, b) => {
   const x = a.filter(affectsRouting);
   const y = b.filter(affectsRouting);
-  return (
-    x.length === y.length &&
-    x.every((d, i) => {
-      const o = y[i];
-      return d.uid === o.uid && d.type === o.type && d.x === o.x && d.y === o.y && d.rotation === o.rotation && d.scale === o.scale;
-    })
-  );
+  return x.length === y.length && x.every((d, i) => d.uid === y[i].uid && sameSpot(d, y[i]));
 };
 
 /**
@@ -731,6 +728,39 @@ export function routeAll(doc, prior) {
 export function priorLayout(routed) {
   if (!routed || !routed.key) return null;
   return { devices: routed.source.devices, wires: routed.source.wires, routes: routed.routes };
+}
+
+/**
+ * What the canvas shows while the real routes are still being worked out: a
+ * wire whose ends haven't moved keeps the route it already has, and the rest
+ * get a quick simple path straight away, so there is always something sensible
+ * on screen. Takes the same starting point as routeAll - the drawing the routes
+ * were worked out from, with those routes - so the two drawings can't be mixed
+ * up: measure against the one being drawn now and nothing looks moved, which
+ * leaves every wire behind while a device is dragged.
+ */
+export function interimRoutes(doc, prior) {
+  const before = new Map((prior ? prior.devices : []).map((d) => [d.uid, d]));
+  const now = new Map(doc.devices.map((d) => [d.uid, d]));
+  const oldWires = new Map((prior ? prior.wires : []).map((w) => [w.uid, w]));
+  const had = prior ? prior.routes : new Map();
+  const map = new Map();
+  const redrawn = new Set();
+  // A tied end moves with its host wire; a terminal end with its device.
+  const still = (end) =>
+    "wireUid" in end ? !redrawn.has(end.wireUid) : !("deviceUid" in end) || sameSpot(before.get(end.deviceUid), now.get(end.deviceUid));
+  for (const w of wireOrder(doc.wires)) {
+    const prev = had.get(w.uid);
+    const old = oldWires.get(w.uid);
+    if (prev && old && old.route === w.route && sameWireEnd(old.from, w.from) && sameWireEnd(old.to, w.to) && still(w.from) && still(w.to)) {
+      map.set(w.uid, prev);
+    } else {
+      redrawn.add(w.uid);
+      const q = quickRoute(w.from, w.to, doc.devices, w.route, map);
+      if (q) map.set(w.uid, q);
+    }
+  }
+  return map;
 }
 
 /**
