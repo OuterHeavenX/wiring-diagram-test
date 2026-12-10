@@ -1,13 +1,13 @@
 // The editor: header/menu, canvas, selection panels and palette.
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { BelowLabel, DeviceView, WireStubs, WireView } from "./components/CanvasItems.jsx";
+import { BelowLabel, DeviceTerminals, DeviceView, WireStubs, WireView } from "./components/CanvasItems.jsx";
 import { Palette } from "./components/Palette.jsx";
 import { IconButton, MenuItem, Segmented } from "./components/ui.jsx";
 import { DEVICE_BY_TYPE } from "./devices/library.jsx";
-import { EMPTY_DOC, WIRE_COLORS, colorAtEnd, detachLooseTies, uid } from "./lib/diagram.js";
+import { EMPTY_DOC, WIRE_COLORS, colorAtEnd, hasTies, pinTies, uid } from "./lib/diagram.js";
 import { diagramFile, download, fileName, parseDiagramFile, svgMarkup, svgToPng } from "./lib/exporters.js";
-import { distanceToPolyline, nearestOnPolyline, pushOutOfDevices, terminalPoint } from "./lib/geometry.js";
+import { distanceToPolyline, docBounds, nearestOnPolyline, nearestTerminal, pushOutOfDevices, terminalPoint } from "./lib/geometry.js";
 import { historyReducer, initialHistory } from "./lib/history.js";
 import { junctionPoints, routeWire } from "./lib/router.js";
 import { useWireRoutes } from "./lib/routing.js";
@@ -236,6 +236,10 @@ export default function App() {
   // ---------- routing ----------
   // Paused while a device is dragged; wires on it get quick paths meanwhile.
   const { routes, usage, ready: routesReady, whenReady } = useWireRoutes(doc, dragging != null);
+  // Held for the callbacks below, which run long after the render that made them.
+  latest.current.routes = routes;
+  latest.current.routesReady = routesReady;
+  latest.current.whenReady = whenReady;
 
   const preview = useMemo(() => {
     if (!wiringFrom || !pointer) return null;
@@ -257,45 +261,8 @@ export default function App() {
     [doc.wires, routes, showJunctions],
   );
 
-  const endPoint = useCallback(
-    (end) => {
-      if (!("deviceUid" in end)) return { x: end.x, y: end.y };
-      const d = doc.devices.find((x) => x.uid === end.deviceUid);
-      const def = d && DEVICE_BY_TYPE.get(d.type);
-      return d && def ? terminalPoint(d, def, end.terminalId) : null;
-    },
-    [doc.devices],
-  );
-
   /** Area covered by the drawing (for Fit and export). */
-  const bounds = useMemo(() => {
-    let left = Infinity;
-    let top = Infinity;
-    let right = -Infinity;
-    let bottom = -Infinity;
-    for (const d of doc.devices) {
-      const def = DEVICE_BY_TYPE.get(d.type);
-      if (!def) continue;
-      const r = (Math.max(def.w, def.h) / 2) * d.scale + 24;
-      left = Math.min(left, d.x - r);
-      right = Math.max(right, d.x + r);
-      top = Math.min(top, d.y - r);
-      bottom = Math.max(bottom, d.y + r);
-    }
-    for (const w of doc.wires) {
-      const r = routes.get(w.uid);
-      const pts = r ? r.points : [endPoint(w.from), endPoint(w.to)].filter(Boolean);
-      for (const p of pts) {
-        left = Math.min(left, p.x - 10);
-        right = Math.max(right, p.x + 10);
-        top = Math.min(top, p.y - 10);
-        bottom = Math.max(bottom, p.y + 10);
-      }
-    }
-    if (!Number.isFinite(left)) return { x: 0, y: 0, w: 800, h: 600 };
-    const pad = 36;
-    return { x: left - pad, y: top - pad, w: right - left + pad * 2, h: bottom - top + pad * 2 };
-  }, [doc, routes, endPoint]);
+  const bounds = useMemo(() => docBounds(doc, routes), [doc, routes]);
   latest.current.bounds = bounds;
 
   const fitView = useCallback(
@@ -349,25 +316,27 @@ export default function App() {
     setWiringFrom(null);
   }, []);
 
-  const deleteSelection = useCallback(() => {
+  // A wire tied onto a deleted one is left with a free end, written where the
+  // tie is drawn - so this needs routes that match the drawing. For a few
+  // seconds after a device moves the paths on screen are rough ones, and the
+  // position taken from those is wrong by about a hundred units, in the saved
+  // file. So wait for the real routes, but only where a tie is actually at
+  // stake: with none, nothing is written and nothing is worth waiting for. If
+  // the wait gives up, delete anyway - a drawing that won't let go of a wire
+  // would be worse than an end in the wrong place.
+  const deleteSelection = useCallback(async () => {
     const sel = selection;
     if (!sel) return;
+    if (hasTies(latest.current.doc.wires) && !latest.current.routesReady) await latest.current.whenReady();
     const d = latest.current.doc;
-    // Wires tied onto a deleted wire keep a free end where the tie was drawn.
-    const detach = (wires) =>
-      detachLooseTies(
-        wires.map((w) => {
-          const r = routes.get(w.uid);
-          if (!r || !("wireUid" in w.from || "wireUid" in w.to)) return w;
-          const pin = (end, p) => ("wireUid" in end ? { ...end, x: p.x, y: p.y } : end);
-          return { ...w, from: pin(w.from, r.a), to: pin(w.to, r.b) };
-        }),
-      );
+    const stillThere = sel.kind === "device" ? d.devices.some((x) => x.uid === sel.uid) : d.wires.some((w) => w.uid === sel.uid);
+    if (!stillThere) return; // deleted already while we waited
+    const drawn = latest.current.routes;
     if (sel.kind === "device")
-      commit({ devices: d.devices.filter((x) => x.uid !== sel.uid), wires: detach(d.wires.filter((w) => !touches(w, sel.uid))) });
-    else commit({ ...d, wires: detach(d.wires.filter((w) => w.uid !== sel.uid)) });
+      commit({ devices: d.devices.filter((x) => x.uid !== sel.uid), wires: pinTies(d.wires.filter((w) => !touches(w, sel.uid)), drawn) });
+    else commit({ ...d, wires: pinTies(d.wires.filter((w) => w.uid !== sel.uid), drawn) });
     setSelection(null);
-  }, [selection, commit, routes]);
+  }, [selection, commit]);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -698,8 +667,10 @@ export default function App() {
       return;
     }
     if (pointers.current.size >= 2) return; // second finger of a pinch
-    // Carries the device too, so sliding off a terminal drags the device.
-    press(e, "terminal", { deviceUid, terminalId });
+    // The dot nearest the finger, not the one whose turn it was to be drawn
+    // last: with two devices close together, that one took taps aimed at the
+    // other's dot. Carries the device too, so sliding off a terminal drags it.
+    press(e, "terminal", nearestTerminal(latest.current.doc.devices, toWorld(e.clientX, e.clientY)) ?? { deviceUid, terminalId });
   };
   handlers.current.wireDown = (e, wireUid) => {
     e.stopPropagation();
@@ -1050,9 +1021,24 @@ export default function App() {
                     device={d}
                     def={def}
                     selected={selection?.kind === "device" && selection.uid === d.uid}
+                    onPointerDown={stable.deviceDown}
+                  />
+                );
+              })}
+
+              {/* Every device's terminals, over every device's box, so the dot
+                  you tap is the dot you hit. See DeviceTerminals. */}
+              {doc.devices.map((d) => {
+                const def = DEVICE_BY_TYPE.get(d.type);
+                if (!def) return null;
+                return (
+                  <DeviceTerminals
+                    key={`terminals-${d.uid}`}
+                    device={d}
+                    def={def}
+                    selected={selection?.kind === "device" && selection.uid === d.uid}
                     wiring={wiringFrom != null}
                     wiringTerminal={wiringFrom?.deviceUid === d.uid ? wiringFrom.terminalId : null}
-                    onPointerDown={stable.deviceDown}
                     onTerminal={stable.terminal}
                   />
                 );

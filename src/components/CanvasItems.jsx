@@ -71,22 +71,19 @@ export const WireStubs = memo(function WireStubs({ wire, route }) {
   );
 });
 
+/** Where a device sits: shared, so its shape and its terminals land together. */
+const placement = (device, def) =>
+  `translate(${device.x} ${device.y}) rotate(${device.rotation}) scale(${device.scale}) translate(${-def.w / 2} ${-def.h / 2})`;
+
 /**
- * A placed device with its terminals.
- * wiringTerminal: id of this device's terminal a wire is being drawn from (or null)
- * wiring: true while any wire is being drawn (all terminals glow)
+ * A placed device: the box, the drawing inside it and its label. Its terminals
+ * are drawn by DeviceTerminals instead, in a layer of their own.
  */
-export const DeviceView = memo(function DeviceView({ device, def, selected, wiring, wiringTerminal, onPointerDown, onTerminal }) {
+export const DeviceView = memo(function DeviceView({ device, def, selected, onPointerDown }) {
   const lines = device.label.split("\n");
   const labelX = def.labelX ?? def.w / 2;
-  const showTerminalText = (selected || wiring) && !def.ownTerminalLabels;
-  const focusable = selected || wiring;
   return (
-    <g
-      transform={`translate(${device.x} ${device.y}) rotate(${device.rotation}) scale(${device.scale}) translate(${-def.w / 2} ${-def.h / 2})`}
-      onPointerDown={(e) => onPointerDown(e, device)}
-      style={{ cursor: "grab" }}
-    >
+    <g transform={placement(device, def)} onPointerDown={(e) => onPointerDown(e, device)} style={{ cursor: "grab" }}>
       {selected && (
         <rect data-export-hide x={-7} y={-7} width={def.w + 14} height={def.h + 14} fill="none" stroke="#e8590c" strokeWidth={1.8 / device.scale} strokeDasharray="6 4" rx={6} />
       )}
@@ -109,67 +106,83 @@ export const DeviceView = memo(function DeviceView({ device, def, selected, wiri
           ))}
         </text>
       )}
-      <g data-export-hide>
-        {def.terminals.map((t) => {
-          const isStart = wiringTerminal === t.id;
-          const isTarget = wiring && !isStart;
-          const lit = isStart || isTarget;
-          return (
-            <g key={t.id}>
-              <g className={isStart ? "terminal-start" : isTarget ? "terminal-target" : "terminal-point"} pointerEvents="none">
-                <circle className={lit ? "terminal-halo" : undefined} cx={t.x} cy={t.y} r={isStart ? 13 : isTarget ? 11 : 9} fill="#ffb020" opacity={lit ? undefined : 0.16} />
-                {lit && <circle cx={t.x} cy={t.y} r={isStart ? 10 : 8.5} fill="none" stroke="#e8590c" strokeWidth={2.4} />}
-                <circle
-                  cx={t.x}
-                  cy={t.y}
-                  r={isStart ? 7.5 : isTarget ? 6.5 : 5}
-                  fill={isStart ? "#e8590c" : isTarget ? "#ffb020" : "#ffffff"}
-                  stroke={lit ? "#9a3412" : INK}
-                  strokeWidth={lit ? 2.2 : 1.8}
-                />
-              </g>
-              {showTerminalText && (
-                <text
-                  x={t.x}
-                  y={t.y >= def.h - 2 ? t.y + 17 : t.y - 13}
-                  textAnchor="middle"
-                  fontFamily={MONO}
-                  fontSize={lit ? 11 : 9.5}
-                  fontWeight={700}
-                  fill={isStart ? "#9a3412" : INK}
-                  stroke={HALO}
-                  strokeWidth={3.5}
-                  paintOrder="stroke"
-                  pointerEvents="none"
-                >
-                  {t.label}
-                </text>
-              )}
+    </g>
+  );
+});
+
+/**
+ * The terminals of one device, drawn in a layer above every device's body, so
+ * that a terminal you can see is a terminal you can tap. Kept inside a device's
+ * own group, as they were, a device placed later covered the terminals of one
+ * placed earlier - its whole box is a tap target, invisible but there - and the
+ * tap arrived at the wrong device, from the wrong terminal.
+ * wiringTerminal: id of this device's terminal a wire is being drawn from (or null)
+ * wiring: true while any wire is being drawn (all terminals glow)
+ */
+export const DeviceTerminals = memo(function DeviceTerminals({ device, def, selected, wiring, wiringTerminal, onTerminal }) {
+  const showTerminalText = (selected || wiring) && !def.ownTerminalLabels;
+  const focusable = selected || wiring;
+  return (
+    <g data-export-hide transform={placement(device, def)}>
+      {def.terminals.map((t) => {
+        const isStart = wiringTerminal === t.id;
+        const isTarget = wiring && !isStart;
+        const lit = isStart || isTarget;
+        return (
+          <g key={t.id}>
+            <g className={isStart ? "terminal-start" : isTarget ? "terminal-target" : "terminal-point"} pointerEvents="none">
+              <circle className={lit ? "terminal-halo" : undefined} cx={t.x} cy={t.y} r={isStart ? 13 : isTarget ? 11 : 9} fill="#ffb020" opacity={lit ? undefined : 0.16} />
+              {lit && <circle cx={t.x} cy={t.y} r={isStart ? 10 : 8.5} fill="none" stroke="#e8590c" strokeWidth={2.4} />}
               <circle
                 cx={t.x}
                 cy={t.y}
-                r={16}
-                fill="transparent"
-                role="button"
-                aria-label={`Terminal ${t.name ?? t.label} on ${device.label || def.name}`}
-                aria-pressed={isStart}
-                tabIndex={focusable ? 0 : -1}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    onTerminal(device.uid, t.id);
-                  }
-                }}
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  onTerminal(device.uid, t.id, e);
-                }}
-                style={{ cursor: "crosshair" }}
+                r={isStart ? 7.5 : isTarget ? 6.5 : 5}
+                fill={isStart ? "#e8590c" : isTarget ? "#ffb020" : "#ffffff"}
+                stroke={lit ? "#9a3412" : INK}
+                strokeWidth={lit ? 2.2 : 1.8}
               />
             </g>
-          );
-        })}
-      </g>
+            {showTerminalText && (
+              <text
+                x={t.x}
+                y={t.y >= def.h - 2 ? t.y + 17 : t.y - 13}
+                textAnchor="middle"
+                fontFamily={MONO}
+                fontSize={lit ? 11 : 9.5}
+                fontWeight={700}
+                fill={isStart ? "#9a3412" : INK}
+                stroke={HALO}
+                strokeWidth={3.5}
+                paintOrder="stroke"
+                pointerEvents="none"
+              >
+                {t.label}
+              </text>
+            )}
+            <circle
+              cx={t.x}
+              cy={t.y}
+              r={16}
+              fill="transparent"
+              role="button"
+              aria-label={`Terminal ${t.name ?? t.label} on ${device.label || def.name}`}
+              aria-pressed={isStart}
+              tabIndex={focusable ? 0 : -1}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onTerminal(device.uid, t.id);
+                }
+              }}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onTerminal(device.uid, t.id, e);
+              }}
+              style={{ cursor: "crosshair" }}
+            />
+          </g>
+        );
+      })}
     </g>
   );
 });

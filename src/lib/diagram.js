@@ -60,6 +60,27 @@ function cleanEnd(end) {
  * Wire ends tied onto a wire that no longer exists become free points where
  * they were, so deleting a wire never deletes the wires tied to it.
  */
+/** True if any wire is tied onto another one. */
+export const hasTies = (wires) => wires.some((w) => "wireUid" in w.from || "wireUid" in w.to);
+
+/**
+ * Write every tied end where it is drawn now, then let go of the ties whose
+ * host wire has gone, which leaves those ends loose exactly where they were.
+ * The routes handed in have to match the drawing: from the rough paths shown
+ * while a move is still being worked out, this wrote the end about a hundred
+ * units along its host - saved, and still there after a reload.
+ */
+export function pinTies(wires, routes) {
+  return detachLooseTies(
+    wires.map((w) => {
+      const r = routes.get(w.uid);
+      if (!r || !hasTies([w])) return w;
+      const pin = (end, p) => ("wireUid" in end ? { ...end, x: p.x, y: p.y } : end);
+      return { ...w, from: pin(w.from, r.a), to: pin(w.to, r.b) };
+    }),
+  );
+}
+
 export function detachLooseTies(wires) {
   const have = new Set(wires.map((w) => w.uid));
   const fix = (end, self) => ("wireUid" in end && (!have.has(end.wireUid) || end.wireUid === self) ? { x: end.x, y: end.y } : end);

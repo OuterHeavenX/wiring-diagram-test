@@ -10,7 +10,7 @@ const entry = `
   export * from "./src/lib/diagram.js";
   export { distanceToPolyline, nearestOnPolyline } from "./src/lib/geometry.js";
   export { pngScale, fileName, parseDiagramFile } from "./src/lib/exporters.js";
-  export { obstacleBoxes, segmentHitsBox } from "./src/lib/geometry.js";
+  export { TERMINAL_REACH, docBounds, nearestTerminal, obstacleBoxes, segmentHitsBox, terminalPoint } from "./src/lib/geometry.js";
   export { DEVICES, DEVICE_BY_TYPE } from "./src/devices/library.jsx";
 `;
 const out = await esbuild.build({
@@ -626,6 +626,106 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   const huge = [...spread, [-1e308, -1e308, -1e308, -1e308], [1e308, 1e308, 1e308, 1e308], [-Infinity, -Infinity, Infinity, Infinity]];
   const wrongHuge = agrees(huge, probes);
   check(wrongHuge.length === 0, `a drawing too wide to measure is looked up the same way${wrongHuge.length ? `: ${JSON.stringify(wrongHuge, plainly)}` : ""}`);
+}
+
+// Which terminal a tap takes. Every device carries a tap target the size of
+// its whole box, and its terminals carry one each; drawn in the order the
+// devices were placed, a device placed later covered an earlier one's dots, so
+// a tap dead centre on a dot that was plainly on screen went to the wrong
+// device, and from the wrong terminal. Two dots of their own can overlap too,
+// close enough together, and there the nearest one has to win.
+{
+  const relay = lib.DEVICE_BY_TYPE.get("relay");
+  const ids = relay.terminals.map((t) => t.id);
+  const place = (uid, x, y, scale = 1) => ({ uid, type: "relay", x, y, label: "", rotation: 0, scale });
+  const a = place("a", 400, 400);
+  const aDot = lib.terminalPoint(a, relay, ids[0]);
+  const bDotAtOrigin = lib.terminalPoint(place("b", 0, 0), relay, ids[1]);
+  // b is placed second, so it is drawn over a - and its second dot sits six
+  // units from a's first one, well inside a finger.
+  const b = place("b", aDot.x + 6 - bDotAtOrigin.x, aDot.y - bDotAtOrigin.y);
+  const both = [a, b];
+  const onA = lib.nearestTerminal(both, aDot);
+  check(
+    onA && onA.deviceUid === "a" && onA.terminalId === ids[0],
+    "a tap dead centre on one device's dot takes that dot, not the device drawn over it",
+  );
+  const nearerB = lib.nearestTerminal(both, { x: aDot.x + 4, y: aDot.y });
+  check(nearerB && nearerB.deviceUid === "b" && nearerB.terminalId === ids[1], "and a tap nearer the other dot takes that one");
+  check(lib.nearestTerminal(both, { x: 40000, y: 40000 }) === null, "a tap nowhere near a terminal takes none");
+  // Straight out from the dot, away from the body, so no other dot is nearer.
+  const out = (d, scale) => {
+    const dev = place("s", 0, 0, scale);
+    const q = lib.terminalPoint(dev, relay, ids[0]);
+    const len = Math.hypot(q.x, q.y) || 1;
+    return lib.nearestTerminal([dev], { x: q.x + (q.x / len) * d, y: q.y + (q.y / len) * d });
+  };
+  check(
+    out(lib.TERMINAL_REACH - 2, 1)?.terminalId === ids[0] && out(lib.TERMINAL_REACH + 4, 1) === null,
+    `a tap within ${lib.TERMINAL_REACH} of a dot counts and one past it does not`,
+  );
+  check(out(6, 0.25) === null && out(3, 0.25)?.terminalId === ids[0], "and a device drawn small has a smaller dot to hit");
+}
+
+// The area the drawing covers. One end of one wire holding a number that isn't
+// a real one used to cost the whole sheet: the area came out Infinity wide, so
+// Fit, both zoom buttons and pan did nothing and the exported SVG named a size
+// no viewer opens. This app's own save can't write such a file - Infinity goes
+// out as null and is dropped on load - but a hand-edited one, or one another
+// tool wrote, can, so the premise is checked first.
+{
+  const wire = (uid, from, to) => ({ uid, from, to, color: "#000", style: "solid", route: "elbow", label: "" });
+  const sheet = (wires) =>
+    lib.normalizeDoc({
+      devices: [{ uid: "d0", type: "relay", x: 200, y: 200, label: "", rotation: 0, scale: 1 }],
+      wires,
+    });
+  const good = wire("w1", { x: 100, y: 100 }, { x: 500, y: 300 });
+  const bad = wire("w2", { x: 120, y: 160 }, { x: 1e999, y: 1e999 });
+  const withBad = sheet([good, bad]);
+  const noRoutes = new Map();
+  check(
+    withBad.wires.length === 2 && !Number.isFinite(withBad.wires[1].to.x),
+    "a wire end that isn't a real number does survive being loaded (so the area has to cope with one)",
+  );
+  const b = lib.docBounds(withBad, noRoutes);
+  const plain = lib.docBounds(sheet([good]), noRoutes);
+  check(
+    Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.w) && Number.isFinite(b.h),
+    `the area stays a real size with such an end in the drawing (${Math.round(b.w)} by ${Math.round(b.h)})`,
+  );
+  check(
+    b.x === plain.x && b.y === plain.y && b.w === plain.w && b.h === plain.h,
+    "and it is the area the rest of the drawing covers: the unusable end counts for nothing",
+  );
+  check(b.x <= 54 && b.x + b.w >= 546 && b.y + b.h >= 346, "which still takes in both ends of the wire beside it");
+  const allBad = sheet([wire("w3", { x: 1e999, y: 0 }, { x: 0, y: 1e999 })]);
+  const none = lib.docBounds({ devices: [], wires: allBad.wires }, noRoutes);
+  check(none.w === 800 && none.h === 600, "a drawing with nothing placeable in it falls back to a plain sheet");
+}
+
+// Deleting a wire leaves any wire tied onto it with a free end, which is
+// written where the tie is drawn. It has to come from routes that match the
+// drawing: taken from the rough paths shown while a move is still being worked
+// out, the end landed about a hundred units along its host, in the saved file.
+{
+  const wire = (uid, from, to) => ({ uid, from, to, color: "#000", style: "solid", route: "elbow", label: "" });
+  const host = wire("w1", { x: 0, y: 0 }, { x: 400, y: 0 });
+  const tie = wire("w2", { wireUid: "w1", x: 1, y: 2 }, { x: 300, y: 90 });
+  const drawn = new Map([
+    ["w1", { a: { x: 0, y: 0 }, b: { x: 400, y: 0 } }],
+    ["w2", { a: { x: 170, y: 0 }, b: { x: 300, y: 90 } }],
+  ]);
+  check(lib.hasTies([tie]) && !lib.hasTies([host]), "a wire tied onto another is told apart from one that isn't");
+  const orphaned = lib.pinTies([tie], drawn);
+  check(
+    !("wireUid" in orphaned[0].from) && orphaned[0].from.x === 170 && orphaned[0].from.y === 0,
+    `with its host gone the tie is left loose where it was drawn (${orphaned[0].from.x}, ${orphaned[0].from.y}), not where it was first put (1, 2)`,
+  );
+  const kept = lib.pinTies([host, tie], drawn);
+  check(kept[1].from.wireUid === "w1" && kept[1].from.x === 170, "with its host still there it stays tied on, at the point it is drawn");
+  const unrouted = lib.pinTies([tie], new Map());
+  check(unrouted[0].from.x === 1 && unrouted[0].from.y === 2, "and a wire with no route to go by is left exactly as it was");
 }
 
 // The routing hook, run for real. It is the one layer where a single line can
