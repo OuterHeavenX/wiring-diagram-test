@@ -19,6 +19,50 @@ export function terminalPoint(device, def, terminalId) {
   return { x: device.x + dx, y: device.y + dy };
 }
 
+/**
+ * Area the drawing covers, used for Fit and for the size of an export.
+ *
+ * A coordinate that isn't a real number is left out. This app's own save turns
+ * one into null, which is dropped on load, but a file written by hand or by
+ * another tool can carry one - and letting it through cost the whole sheet, not
+ * the one wire: the area came out Infinity wide, so Fit, both zoom buttons and
+ * pan did nothing, and the SVG export named a size no viewer will open.
+ */
+export function docBounds(doc, routes) {
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  const widen = (p, pad) => {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return;
+    left = Math.min(left, p.x - pad);
+    right = Math.max(right, p.x + pad);
+    top = Math.min(top, p.y - pad);
+    bottom = Math.max(bottom, p.y + pad);
+  };
+  for (const d of doc.devices) {
+    const def = DEVICE_BY_TYPE.get(d.type);
+    if (!def) continue;
+    widen(d, (Math.max(def.w, def.h) / 2) * d.scale + 24);
+  }
+  for (const w of doc.wires) {
+    const r = routes.get(w.uid);
+    const pts = r ? r.points : [endOf(w.from, doc.devices), endOf(w.to, doc.devices)].filter(Boolean);
+    for (const p of pts) widen(p, 10);
+  }
+  if (!Number.isFinite(left)) return { x: 0, y: 0, w: 800, h: 600 };
+  const pad = 36;
+  return { x: left - pad, y: top - pad, w: right - left + pad * 2, h: bottom - top + pad * 2 };
+}
+
+/** Where one end of a wire sits, with no route to go by. */
+function endOf(end, devices) {
+  if (!("deviceUid" in end)) return { x: end.x, y: end.y };
+  const d = devices.find((x) => x.uid === end.deviceUid);
+  const def = d && DEVICE_BY_TYPE.get(d.type);
+  return d && def ? terminalPoint(d, def, end.terminalId) : null;
+}
+
 /** Axis-aligned bounding box of a placed device. */
 export function deviceBox(device, def) {
   const r = quarterTurn(device.rotation);
@@ -33,6 +77,51 @@ export function deviceBox(device, def) {
     uid: device.uid,
     type: device.type,
   };
+}
+
+/** How far a tap may land from a terminal and still count, in the device's own units. */
+export const TERMINAL_REACH = 16;
+/** How wide the dot is drawn, in the same units: the part you can see and aim at. */
+export const TERMINAL_DOT = 9;
+
+/**
+ * What a press at `p` is aimed at: a terminal to wire from, a device to pick
+ * up, or nothing. Reach and dot are measured per device, because one drawn at
+ * half size has half-size dots.
+ *
+ * Two devices placed close together can have terminals within a finger of each
+ * other, and whichever was drawn last used to take every tap in the overlap,
+ * including one aimed dead centre at the other's dot. Terminals are drawn in a
+ * layer above every device now, so a dot you can see is a dot you can tap - but
+ * each dot's tap ring reaches well past the dot, and that reach must not take a
+ * press aimed at a device drawn above the dot's own: a copy placed beside its
+ * original moved the original, and the saved file said so. So a dot wins where
+ * it is painted; anywhere else inside a device, the device drawn there has it,
+ * its own dots in reach first, which is what happened when every dot lived in
+ * its own device's group.
+ */
+export function aimAt(devices, p) {
+  const hits = []; // every terminal, with how far the press fell from it
+  let top = null; // the last drawn of the devices the press landed inside
+  for (const d of devices) {
+    const def = DEVICE_BY_TYPE.get(d.type);
+    if (!def) continue;
+    const s = Math.abs(d.scale);
+    const box = deviceBox(d, def);
+    // Edges included, unlike insideBox: a press on the very edge of a device is
+    // on that device, which is where the browser's own hit test put it.
+    if (p.x >= box.left && p.x <= box.right && p.y >= box.top && p.y <= box.bottom) top = d.uid;
+    for (const t of def.terminals) {
+      const q = terminalPoint(d, def, t.id);
+      if (q) hits.push({ deviceUid: d.uid, terminalId: t.id, dist: Math.hypot(q.x - p.x, q.y - p.y), dot: TERMINAL_DOT * s, reach: TERMINAL_REACH * s });
+    }
+  }
+  const nearest = (ok) => hits.reduce((best, h) => (ok(h) && (!best || h.dist < best.dist) ? h : best), null);
+  const terminal = (h) => (h ? { kind: "terminal", deviceUid: h.deviceUid, terminalId: h.terminalId } : null);
+  const onDot = terminal(nearest((h) => h.dist <= h.dot));
+  if (onDot) return onDot;
+  if (top != null) return terminal(nearest((h) => h.deviceUid === top && h.dist <= h.reach)) ?? { kind: "device", deviceUid: top };
+  return terminal(nearest((h) => h.dist <= h.reach));
 }
 
 /** Boxes wires should avoid, grown by `pad` on every side. */

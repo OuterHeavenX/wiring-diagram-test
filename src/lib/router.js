@@ -78,7 +78,15 @@ export function wireNets(wires) {
 /** Map of wire uid -> bundle id: wires that may share a path (same net and color). */
 export function wireBundles(wires) {
   const nets = wireNets(wires);
-  return new Map(wires.map((w) => [w.uid, `${nets.get(w.uid)}|${w.color}`]));
+  // Name each connection after the first wire on it. The union-find's own root
+  // moves about as wires come and go; this name changes only when the
+  // connection really does, which is what lets routes be reused.
+  const name = new Map();
+  for (const w of wires) {
+    const root = nets.get(w.uid);
+    if (!name.has(root)) name.set(root, w.uid);
+  }
+  return new Map(wires.map((w) => [w.uid, `${name.get(nets.get(w.uid))}|${w.color}`]));
 }
 
 /**
@@ -103,8 +111,159 @@ export function wireOrder(wires) {
   return out;
 }
 
+/**
+ * How much room a wire tries to leave around a device, widest first: each rung
+ * is tried in turn until one gets the wire through. Exported so that a check
+ * can ask what the first rung is instead of repeating the number.
+ */
+export const CLEARANCES = [36, 24, 14, 7, 3];
+
+/** How wide a bucket is, before a spread-out drawing stretches it. */
+const BUCKET = 64;
+/** Most buckets along one side, so a sprawling drawing can't blow up memory. */
+const BUCKETS_MAX = 128;
+
+/**
+ * A coarse bucket grid over things that have an extent (wire segments, device
+ * boxes), so the search can ask "what is near here?" instead of walking the
+ * whole drawing for every step it considers.
+ *
+ * Anything outside a query's reach adds nothing to the cost and cannot block a
+ * step, so the answers are the same as looking at everything -- and because
+ * hits come back in the order the items were placed, the arithmetic is too.
+ * Exported so the checks can hold it to the whole-list scan it replaced.
+ *
+ * Both the extents put in and the rectangles asked about must give their lowest
+ * corner first, as indexBoxes already requires: a rectangle handed over the
+ * other way round is empty, and this answers for the empty one.
+ */
+export function bucketIndex(n, extentAt) {
+  const ext = new Float64Array(n * 4);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const e = extentAt(i);
+    ext[i * 4] = e[0];
+    ext[i * 4 + 1] = e[1];
+    ext[i * 4 + 2] = e[2];
+    ext[i * 4 + 3] = e[3];
+    if (e[0] < minX) minX = e[0];
+    if (e[1] < minY) minY = e[1];
+    if (e[2] > maxX) maxX = e[2];
+    if (e[3] > maxY) maxY = e[3];
+  }
+  // Buckets are a lane or so across, but grow if the drawing is spread out, so
+  // the grid stays a sensible size however far apart the devices are. A corrupt
+  // saved file can be so spread out that its width is no longer a number; that
+  // collapses to a single bucket, which is just the whole-list scan this
+  // replaced, so such a drawing still routes instead of failing.
+  const spanX = Number.isFinite(maxX - minX) ? maxX - minX : 0;
+  const spanY = Number.isFinite(maxY - minY) ? maxY - minY : 0;
+  const size = n > 0 ? Math.max(BUCKET, spanX / BUCKETS_MAX, spanY / BUCKETS_MAX) : BUCKET;
+  const cols = n > 0 ? Math.max(1, Math.floor(spanX / size) + 1) : 1;
+  const rows = n > 0 ? Math.max(1, Math.floor(spanY / size) + 1) : 1;
+  const cells = new Array(cols * rows);
+  // Which bucket a coordinate belongs to. Spelt out rather than clamped with
+  // Math.min/Math.max so that it always answers with a bucket that exists: a
+  // drawing wide enough to overflow has an edge at infinity, and infinity less
+  // infinity is not a number, which no amount of clamping would rescue. Every
+  // comparison below is false for that, which leaves it in the first bucket.
+  const cell = (v, lo, last) => {
+    const c = Math.floor((v - lo) / size);
+    return c >= last ? last : c >= 0 ? c : 0;
+  };
+  // A corrupt saved file can carry a coordinate that isn't a number. It
+  // compares false against everything, so the whole-list scan this index
+  // replaced counted such an item as near whatever it was asked about, and
+  // counted everything as near such a question. The index has to go on saying
+  // that, or it answers a different question from its own filter below. The
+  // upper halves are what do that work: an edge that isn't a number reaches to
+  // the last bucket instead of stopping short. The lower two only spell out
+  // what `cell` already answers for such a value, and are kept beside them so
+  // that the pair for each axis reads as one rule. Note it is each edge on its
+  // own: a span with one bad side still starts, or stops, where its good side
+  // says - only a span bad at both ends covers every bucket.
+  const loX = (x) => (x === x ? cell(x, minX, cols - 1) : 0);
+  const hiX = (x) => (x === x ? cell(x, minX, cols - 1) : cols - 1);
+  const loY = (y) => (y === y ? cell(y, minY, rows - 1) : 0);
+  const hiY = (y) => (y === y ? cell(y, minY, rows - 1) : rows - 1);
+  for (let i = 0; i < n; i++) {
+    const x0 = loX(ext[i * 4]);
+    const y0 = loY(ext[i * 4 + 1]);
+    const x1 = hiX(ext[i * 4 + 2]);
+    const y1 = hiY(ext[i * 4 + 3]);
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const k = y * cols + x;
+        (cells[k] ??= []).push(i);
+      }
+    }
+  }
+  // Scratch space, reused by every query: hits are gathered, de-duplicated by
+  // stamp, then insertion-sorted back into placement order. One buffer per
+  // index, so finish reading `hits` before asking the same index again.
+  const hits = new Int32Array(n);
+  const stamp = new Int32Array(n);
+  let round = 0;
+  return {
+    hits,
+    /** Fills `hits` with the items touching this rectangle; returns how many. */
+    near(x0, y0, x1, y1) {
+      if (n === 0) return 0;
+      round++;
+      let count = 0;
+      const ax = loX(x0);
+      const ay = loY(y0);
+      const bx = hiX(x1);
+      const by = hiY(y1);
+      for (let y = ay; y <= by; y++) {
+        for (let x = ax; x <= bx; x++) {
+          const list = cells[y * cols + x];
+          if (!list) continue;
+          for (let j = 0; j < list.length; j++) {
+            const i = list[j];
+            if (stamp[i] === round) continue;
+            stamp[i] = round;
+            if (ext[i * 4] > x1 || ext[i * 4 + 2] < x0 || ext[i * 4 + 1] > y1 || ext[i * 4 + 3] < y0) continue;
+            let k = count++;
+            while (k > 0 && hits[k - 1] > i) {
+              hits[k] = hits[k - 1];
+              k--;
+            }
+            hits[k] = i;
+          }
+        }
+      }
+      return count;
+    },
+  };
+}
+
+/** Index of the wire segments already placed, for crowdingCost. */
+function indexSegs(segs) {
+  const ix = bucketIndex(segs.length, (i) => {
+    const s = segs[i];
+    return [Math.min(s.p.x, s.q.x), Math.min(s.p.y, s.q.y), Math.max(s.p.x, s.q.x), Math.max(s.p.y, s.q.y)];
+  });
+  ix.segs = segs;
+  return ix;
+}
+
+/** Index of device boxes, for the blocked / hugging tests. */
+function indexBoxes(boxes) {
+  // Normalised like the segments above. A device with a negative scale has a
+  // box whose left edge is to the right of its right edge, and an inside-out
+  // box spans no buckets at all, which would hide it from the search.
+  return bucketIndex(boxes.length, (i) => {
+    const b = boxes[i];
+    return [Math.min(b.left, b.right), Math.min(b.top, b.bottom), Math.max(b.left, b.right), Math.max(b.top, b.bottom)];
+  });
+}
+
 /** Penalty for a new segment a-b given the wires already placed. */
-function crowdingCost(usage, a, b, net) {
+function crowdingCost(index, a, b, net) {
   let cost = 0;
   const horiz = Math.abs(a.y - b.y) < 0.001;
   const vert = Math.abs(a.x - b.x) < 0.001;
@@ -112,7 +271,14 @@ function crowdingCost(usage, a, b, net) {
   const lo = horiz ? Math.min(a.x, b.x) : Math.min(a.y, b.y);
   const hi = horiz ? Math.max(a.x, b.x) : Math.max(a.y, b.y);
   const at = horiz ? a.y : a.x;
-  for (const s of usage.segs) {
+  // Only segments within a lane's width of this step can cost anything: look
+  // at those instead of every segment on the drawing.
+  const segs = index.segs;
+  const count = horiz
+    ? index.near(Math.min(a.x, b.x) - LANE, a.y - LANE, Math.max(a.x, b.x) + LANE, a.y + LANE)
+    : index.near(a.x - LANE, Math.min(a.y, b.y) - LANE, a.x + LANE, Math.max(a.y, b.y) + LANE);
+  for (let h = 0; h < count; h++) {
+    const s = segs[index.hits[h]];
     if (net !== undefined && s.net === net) continue; // same connection: may share
     const sHoriz = Math.abs(s.p.y - s.q.y) < 0.001;
     const sVert = Math.abs(s.p.x - s.q.x) < 0.001;
@@ -155,8 +321,12 @@ function createHeap() {
       while (i > 0) {
         const p = (i - 1) >> 1;
         if (keys[p] <= keys[i]) break;
-        [keys[p], keys[i]] = [keys[i], keys[p]];
-        [vals[p], vals[i]] = [vals[i], vals[p]];
+        const tk = keys[p];
+        keys[p] = keys[i];
+        keys[i] = tk;
+        const tv = vals[p];
+        vals[p] = vals[i];
+        vals[i] = tv;
         i = p;
       }
     },
@@ -175,8 +345,12 @@ function createHeap() {
           if (l < keys.length && keys[l] < keys[m]) m = l;
           if (r < keys.length && keys[r] < keys[m]) m = r;
           if (m === i) break;
-          [keys[m], keys[i]] = [keys[i], keys[m]];
-          [vals[m], vals[i]] = [vals[i], vals[m]];
+          const tk = keys[m];
+          keys[m] = keys[i];
+          keys[i] = tk;
+          const tv = vals[m];
+          vals[m] = vals[i];
+          vals[i] = tv;
           i = m;
         }
       }
@@ -196,12 +370,17 @@ function gridRoute(start, goal, boxes, usage, net) {
     xs.add(b.left).add(b.right).add(b.left - LANE).add(b.right + LANE);
     ys.add(b.top).add(b.bottom).add(b.top - LANE).add(b.bottom + LANE);
   }
-  const area = {
-    left: Math.min(start.x, goal.x, ...boxes.map((b) => b.left)) - 140,
-    right: Math.max(start.x, goal.x, ...boxes.map((b) => b.right)) + 140,
-    top: Math.min(start.y, goal.y, ...boxes.map((b) => b.top)) - 140,
-    bottom: Math.max(start.y, goal.y, ...boxes.map((b) => b.bottom)) + 140,
-  };
+  let bl = Math.min(start.x, goal.x);
+  let br = Math.max(start.x, goal.x);
+  let bt = Math.min(start.y, goal.y);
+  let bb = Math.max(start.y, goal.y);
+  for (const b of boxes) {
+    if (b.left < bl) bl = b.left;
+    if (b.right > br) br = b.right;
+    if (b.top < bt) bt = b.top;
+    if (b.bottom > bb) bb = b.bottom;
+  }
+  const area = { left: bl - 140, right: br + 140, top: bt - 140, bottom: bb + 140 };
   const nearby = {
     segs: usage.segs.filter(
       (s) =>
@@ -211,6 +390,11 @@ function gridRoute(start, goal, boxes, usage, net) {
         Math.min(s.p.y, s.q.y) < area.bottom,
     ),
   };
+  // Wires of the same connection may share a path, so they never cost anything:
+  // leave them out of the index instead of looking at them and skipping them.
+  const others = net === undefined ? nearby.segs : nearby.segs.filter((s) => s.net !== net);
+  const segIndex = indexSegs(others);
+  const boxIndex = indexBoxes(boxes);
   // Lanes next to existing wires, so new wires can run beside them.
   for (const s of nearby.segs) {
     if (Math.abs(s.p.y - s.q.y) < 0.001) for (const k of [1, 2, 3]) ys.add(s.p.y - LANE * k).add(s.p.y + LANE * k);
@@ -238,7 +422,13 @@ function gridRoute(start, goal, boxes, usage, net) {
   const freeCache = new Uint8Array(W * H);
   const open = (ix, iy) => {
     const k = iy * W + ix;
-    if (!freeCache[k]) freeCache[k] = boxes.some((b) => insideBox({ x: X[ix], y: Y[iy] }, b, 0.5)) ? 2 : 1;
+    if (!freeCache[k]) {
+      const p = { x: X[ix], y: Y[iy] };
+      let inside = false;
+      const n = boxIndex.near(p.x, p.y, p.x, p.y);
+      for (let h = 0; h < n && !inside; h++) inside = insideBox(p, boxes[boxIndex.hits[h]], 0.5);
+      freeCache[k] = inside ? 2 : 1;
+    }
     return freeCache[k] === 1;
   };
   if (!open(sx, sy) || !open(gx, gy)) return null;
@@ -249,6 +439,47 @@ function gridRoute(start, goal, boxes, usage, net) {
   const prev = new Int32Array(N).fill(-1);
   const done = new Uint8Array(N);
   const id = (ix, iy, dir) => (iy * W + ix) * 3 + dir;
+  // What a single step between two neighbouring grid points costs. The same
+  // step is considered from both ends and from three arrival directions, and
+  // the answer is the same every time, so work it out once and keep it.
+  // The hugging and crowding parts are kept apart so they can be added in the
+  // same order as before, which keeps the routes identical to the last bit.
+  const stepState = [new Uint8Array(W * H), new Uint8Array(W * H)]; // 0 unknown, 1 known, 2 blocked
+  const stepParts = [new Float64Array(W * H * 2), new Float64Array(W * H * 2)];
+  const workOutStep = (ix, iy, nx, ny, ndir) => {
+    const which = ndir === 1 ? 0 : 1;
+    const slot = ndir === 1 ? iy * W + (nx < ix ? nx : ix) : (ny < iy ? ny : iy) * W + ix;
+    const state = stepState[which];
+    if (state[slot] !== 0) return slot;
+    const here = { x: X[ix], y: Y[iy] };
+    const there = { x: X[nx], y: Y[ny] };
+    // Steps always run along a grid line, so the length is one difference.
+    const step = ndir === 1 ? Math.abs(there.x - here.x) : Math.abs(there.y - here.y);
+    let hug = 0;
+    const bn = boxIndex.near(
+      Math.min(here.x, there.x) - 1,
+      Math.min(here.y, there.y) - 1,
+      Math.max(here.x, there.x) + 1,
+      Math.max(here.y, there.y) + 1,
+    );
+    for (let h = 0; h < bn; h++) {
+      const b = boxes[boxIndex.hits[h]];
+      if (segmentHitsBox(here, there, b)) {
+        state[slot] = 2;
+        return slot;
+      }
+      // Slight penalty for running right along a box edge.
+      if (ndir === 1 && (Math.abs(here.y - b.top) < 0.01 || Math.abs(here.y - b.bottom) < 0.01)) {
+        if (Math.max(Math.min(here.x, there.x), b.left) < Math.min(Math.max(here.x, there.x), b.right)) hug += step * 0.1;
+      } else if (ndir === 2 && (Math.abs(here.x - b.left) < 0.01 || Math.abs(here.x - b.right) < 0.01)) {
+        if (Math.max(Math.min(here.y, there.y), b.top) < Math.min(Math.max(here.y, there.y), b.bottom)) hug += step * 0.1;
+      }
+    }
+    stepParts[which][slot * 2] = hug;
+    stepParts[which][slot * 2 + 1] = crowdingCost(segIndex, here, there, net);
+    state[slot] = 1;
+    return slot;
+  };
   const heap = createHeap();
   const startId = id(sx, sy, 0);
   dist[startId] = 0;
@@ -267,33 +498,21 @@ function gridRoute(start, goal, boxes, usage, net) {
       found = cur;
       break;
     }
-    const here = { x: X[ix], y: Y[iy] };
-    for (const [nx, ny, ndir] of [
-      [ix - 1, iy, 1],
-      [ix + 1, iy, 1],
-      [ix, iy - 1, 2],
-      [ix, iy + 1, 2],
-    ]) {
+    for (let side = 0; side < 4; side++) {
+      const ndir = side < 2 ? 1 : 2;
+      const nx = side === 0 ? ix - 1 : side === 1 ? ix + 1 : ix;
+      const ny = side === 2 ? iy - 1 : side === 3 ? iy + 1 : iy;
       if (nx < 0 || ny < 0 || nx >= W || ny >= H || !open(nx, ny)) continue;
-      const there = { x: X[nx], y: Y[ny] };
-      const step = Math.hypot(there.x - here.x, there.y - here.y);
-      let blocked = false;
-      let hug = 0;
-      for (const b of boxes) {
-        if (segmentHitsBox(here, there, b)) {
-          blocked = true;
-          break;
-        }
-        // Slight penalty for running right along a box edge.
-        if (ndir === 1 && (Math.abs(here.y - b.top) < 0.01 || Math.abs(here.y - b.bottom) < 0.01)) {
-          if (Math.max(Math.min(here.x, there.x), b.left) < Math.min(Math.max(here.x, there.x), b.right)) hug += step * 0.1;
-        } else if (ndir === 2 && (Math.abs(here.x - b.left) < 0.01 || Math.abs(here.x - b.right) < 0.01)) {
-          if (Math.max(Math.min(here.y, there.y), b.top) < Math.min(Math.max(here.y, there.y), b.bottom)) hug += step * 0.1;
-        }
-      }
-      if (blocked) continue;
+      const which = ndir === 1 ? 0 : 1;
+      const slot = workOutStep(ix, iy, nx, ny, ndir);
+      if (stepState[which][slot] === 2) continue; // a device is in the way
+      const step = ndir === 1 ? Math.abs(X[nx] - X[ix]) : Math.abs(Y[ny] - Y[iy]);
       const bend = dir !== 0 && dir !== ndir ? BEND_COST : 0;
-      const cost = dist[cur] + step + bend + hug + crowdingCost(nearby, here, there, net);
+      // Added in this order on purpose: it matches what the search used to do.
+      let cost = dist[cur] + step;
+      cost += bend;
+      cost += stepParts[which][slot * 2];
+      cost += stepParts[which][slot * 2 + 1];
       const next = id(nx, ny, ndir);
       if (cost < dist[next]) {
         dist[next] = cost;
@@ -342,7 +561,7 @@ export function routeWire(from, to, devices, route, usage, net, routes) {
     if (clear) return result(simplePath(A.point, B.point, "curve", A.dir, B.dir).d, pts, A.point, B.point);
   }
 
-  for (const clearance of [36, 24, 14, 7, 3]) {
+  for (const clearance of CLEARANCES) {
     const boxes = obstacleBoxes(devices, clearance);
     const start = exitPoint(A, devices, clearance);
     const goal = exitPoint(B, devices, clearance);
@@ -418,20 +637,153 @@ export function quickRoute(from, to, devices, route, routes) {
   return { d: roundedPath(points, 16), points, labelPoint: midpointAlong(points), a: A.point, b: B.point, stubA, stubB };
 }
 
-/** Routes every wire in order. Returns { routes: Map(uid -> route), usage }. */
-export function routeAll(doc) {
+const sameWireEnd = (a, b) =>
+  "deviceUid" in a
+    ? "deviceUid" in b && a.deviceUid === b.deviceUid && a.terminalId === b.terminalId
+    : "wireUid" in a
+      ? "wireUid" in b && a.wireUid === b.wireUid && a.x === b.x && a.y === b.y
+      : !("deviceUid" in b) && !("wireUid" in b) && a.x === b.x && a.y === b.y;
+
+/**
+ * Does the router care where this device is? Labels and arrows are drawn on the
+ * canvas but wires route straight over them (`obstacle: false`) and nothing can
+ * be wired to one (no terminals), so moving a label can't change a route - and
+ * so it mustn't throw away the routes we already have.
+ */
+const affectsRouting = (d) => {
+  const def = DEVICE_BY_TYPE.get(d.type);
+  return !!def && (def.obstacle !== false || def.terminals.length > 0);
+};
+
+/** The same device, still where it was? (Not which device - that's the uid.) */
+const sameSpot = (a, b) => !!a && !!b && a.type === b.type && a.x === b.x && a.y === b.y && a.rotation === b.rotation && a.scale === b.scale;
+
+/** Same devices, in the same order, in the same places? */
+const sameDevices = (a, b) => {
+  const x = a.filter(affectsRouting);
+  const y = b.filter(affectsRouting);
+  return x.length === y.length && x.every((d, i) => d.uid === y[i].uid && sameSpot(d, y[i]));
+};
+
+/**
+ * How many wires at the start of the order would route exactly as they did
+ * last time. Each wire is routed against the ones placed before it, so every
+ * wire up to the first change gets the same answer; from there on, nothing is
+ * safe to keep.
+ */
+function reusable(doc, order, bundles, prior) {
+  if (!prior || !sameDevices(prior.devices, doc.devices)) return 0;
+  const before = wireOrder(prior.wires);
+  const beforeBundles = wireBundles(prior.wires);
+  let keep = 0;
+  while (keep < order.length && keep < before.length) {
+    const w = order[keep];
+    const o = before[keep];
+    if (
+      w.uid !== o.uid ||
+      w.route !== o.route ||
+      bundles.get(w.uid) !== beforeBundles.get(o.uid) ||
+      !sameWireEnd(w.from, o.from) ||
+      !sameWireEnd(w.to, o.to)
+    ) {
+      break;
+    }
+    keep++;
+  }
+  return keep;
+}
+
+/** How many wires would have to be worked out again, given a previous result. */
+export function routeWork(doc, prior) {
+  const order = wireOrder(doc.wires);
+  return order.length - reusable(doc, order, wireBundles(doc.wires), prior);
+}
+
+/**
+ * Routes every wire in order. Returns { routes: Map(uid -> route), usage }.
+ *
+ * Pass the previous result as `prior` — { devices, wires, routes } — and the
+ * wires whose turn comes before the first change keep the routes they had.
+ * Adding a wire, deleting the last one, or changing one near the end then
+ * costs only the wires from the change onwards instead of the whole drawing.
+ */
+export function routeAll(doc, prior, onWire) {
   const usage = createUsage();
   const routes = new Map();
   const bundles = wireBundles(doc.wires);
-  for (const w of wireOrder(doc.wires)) {
+  const order = wireOrder(doc.wires);
+  const keep = reusable(doc, order, bundles, prior);
+  for (let i = 0; i < keep; i++) {
+    const w = order[i];
+    const r = prior.routes.get(w.uid);
+    if (!r) continue; // it had no route last time either (a deleted device)
+    routes.set(w.uid, r);
+    addToUsage(usage, r.points, bundles.get(w.uid));
+  }
+  for (let i = keep; i < order.length; i++) {
+    const w = order[i];
     const net = bundles.get(w.uid);
     const r = routeWire(w.from, w.to, doc.devices, w.route, usage, net, routes);
     if (r) {
       routes.set(w.uid, r);
       addToUsage(usage, r.points, net);
     }
+    // The one way a worker can say it is still alive: its thread is inside this
+    // loop and will not answer anything else until the loop ends.
+    if (onWire) onWire(i + 1, order.length);
   }
   return { routes, usage };
+}
+
+/**
+ * Where the next route starts from: a drawing, together with the routes just
+ * worked out for it. Built at the moment those routes arrive, so the drawing
+ * kept is the one they belong to and nothing later has to work out which that
+ * was. It has to be that drawing and not the one being edited now - pair a new
+ * drawing with old routes and every wire looks as though it had already been
+ * routed, so nothing moves and the drawing goes stale, which on a phone reads
+ * as the symbol following your finger while its wires stay behind.
+ *
+ * Holding it this way leaves the app with no drawing to confuse it with, rather
+ * than making the mistake unwriteable: an earlier version of this comment
+ * claimed the latter, which was never true. What rules it out is that the
+ * checks run the hook and watch the wires move.
+ */
+export function layoutFrom(doc, routes) {
+  return { devices: doc.devices, wires: doc.wires, routes };
+}
+
+/**
+ * What the canvas shows while the real routes are still being worked out: a
+ * wire whose ends haven't moved keeps the route it already has, and the rest
+ * get a quick simple path straight away, so there is always something sensible
+ * on screen. Takes the same starting point as routeAll - the drawing the routes
+ * were worked out from, with those routes - so the two drawings can't be mixed
+ * up: measure against the one being drawn now and nothing looks moved, which
+ * leaves every wire behind while a device is dragged.
+ */
+export function interimRoutes(doc, prior) {
+  const before = new Map((prior ? prior.devices : []).map((d) => [d.uid, d]));
+  const now = new Map(doc.devices.map((d) => [d.uid, d]));
+  const oldWires = new Map((prior ? prior.wires : []).map((w) => [w.uid, w]));
+  const had = prior ? prior.routes : new Map();
+  const map = new Map();
+  const redrawn = new Set();
+  // A tied end moves with its host wire; a terminal end with its device.
+  const still = (end) =>
+    "wireUid" in end ? !redrawn.has(end.wireUid) : !("deviceUid" in end) || sameSpot(before.get(end.deviceUid), now.get(end.deviceUid));
+  for (const w of wireOrder(doc.wires)) {
+    const prev = had.get(w.uid);
+    const old = oldWires.get(w.uid);
+    if (prev && old && old.route === w.route && sameWireEnd(old.from, w.from) && sameWireEnd(old.to, w.to) && still(w.from) && still(w.to)) {
+      map.set(w.uid, prev);
+    } else {
+      redrawn.add(w.uid);
+      const q = quickRoute(w.from, w.to, doc.devices, w.route, map);
+      if (q) map.set(w.uid, q);
+    }
+  }
+  return map;
 }
 
 /**
@@ -442,7 +794,7 @@ export function routeAll(doc) {
 export function layoutKey(doc) {
   let k = "";
   for (const d of doc.devices) {
-    if (!DEVICE_BY_TYPE.has(d.type)) continue;
+    if (!affectsRouting(d)) continue;
     k += `${d.uid},${d.type},${d.x},${d.y},${d.rotation},${d.scale};`;
   }
   k += "|";
