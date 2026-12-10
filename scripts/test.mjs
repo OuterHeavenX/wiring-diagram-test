@@ -12,6 +12,7 @@ const entry = `
   export { pngScale, fileName, parseDiagramFile } from "./src/lib/exporters.js";
   export { TERMINAL_REACH, docBounds, nearestTerminal, obstacleBoxes, segmentHitsBox, terminalPoint } from "./src/lib/geometry.js";
   export { DEVICES, DEVICE_BY_TYPE } from "./src/devices/library.jsx";
+  export * as store from "./src/lib/storage.js";
 `;
 const out = await esbuild.build({
   stdin: { contents: entry, resolveDir: root, loader: "js" },
@@ -24,6 +25,23 @@ const out = await esbuild.build({
 });
 const lib = await import("data:text/javascript;base64," + Buffer.from(out.outputFiles[0].text).toString("base64"));
 
+// The worker's own file, bundled and run here against a stand-in for the thread
+// it normally lives on. Nothing else covers it: the checks below drive the
+// stand-in Worker themselves, so they would pass just as well if this file said
+// nothing until it was finished - which is the one thing the page cannot cope
+// with, because silence is how it tells a dead worker from a busy one.
+const workerOut = await esbuild.build({
+  stdin: { contents: 'import "./src/lib/routeWorker.js";', resolveDir: root, loader: "js" },
+  bundle: true,
+  write: false,
+  format: "esm",
+  platform: "node",
+  logLevel: "warning",
+});
+const thread = { posts: [], postMessage(m) { this.posts.push(m); }, onmessage: null };
+globalThis.self = thread;
+await import("data:text/javascript;base64," + Buffer.from(workerOut.outputFiles[0].text).toString("base64"));
+
 // useWireRoutes is a React hook, so it gets a bundle of its own, built against
 // the stand-in in scripts/hookRuntime.mjs - small enough to drive by hand, so
 // the checks can run the hook instead of reading its file as text. The worker's
@@ -33,7 +51,7 @@ const lib = await import("data:text/javascript;base64," + Buffer.from(out.output
 const hookOut = await esbuild.build({
   stdin: {
     contents: `
-      export { useWireRoutes } from "./src/lib/routing.js";
+      export { FIRST_WORD, QUIET, useWireRoutes } from "./src/lib/routing.js";
       export { render, unmount } from "./scripts/hookRuntime.mjs";
     `,
     resolveDir: root,
@@ -667,6 +685,51 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   check(out(6, 0.25) === null && out(3, 0.25)?.terminalId === ids[0], "and a device drawn small has a smaller dot to hit");
 }
 
+// Word from the worker that it is still alive. Its thread is inside routeAll
+// and answers nothing else until that returns, so the only sign of life it can
+// give is a word after each wire. Without it the page cannot tell a worker
+// working from a worker gone, and a gone one was waited on for ever.
+{
+  const panel = lib.normalizeDoc({
+    devices: [
+      { uid: "x", type: "transformer", x: 200, y: 900, label: "", rotation: 0, scale: 1 },
+      { uid: "z", type: "zone-controller", x: 900, y: 300, label: "", rotation: 0, scale: 1 },
+      { uid: "t", type: "pelican-ta1", x: 1500, y: 600, label: "", rotation: 0, scale: 1 },
+    ],
+    wires: [
+      { uid: "w1", from: { deviceUid: "x", terminalId: "r" }, to: { deviceUid: "z", terminalId: "r" }, color: "#000", style: "solid", route: "elbow", label: "" },
+      { uid: "w2", from: { deviceUid: "x", terminalId: "c" }, to: { deviceUid: "z", terminalId: "c" }, color: "#000", style: "solid", route: "elbow", label: "" },
+      { uid: "w3", from: { deviceUid: "z", terminalId: "r" }, to: { deviceUid: "t", terminalId: "r" }, color: "#000", style: "solid", route: "elbow", label: "" },
+    ],
+  });
+  const seen = [];
+  const out = lib.routeAll(panel, undefined, (done, total) => seen.push(`${done}/${total}`));
+  check(
+    seen.length === panel.wires.length && seen.at(-1) === `${panel.wires.length}/${panel.wires.length}`,
+    `routing says where it has got to after every wire (${seen.join(" ")})`,
+  );
+  const prior = { devices: panel.devices, wires: panel.wires, routes: out.routes };
+  const again = [];
+  lib.routeAll(panel, prior, (done) => again.push(done));
+  check(again.length === 0, "and says nothing for wires it did not have to work out again");
+
+  // Now the worker's own file, on a stand-in thread.
+  thread.posts.length = 0;
+  thread.onmessage({ data: { id: 9, doc: panel, prior: { devices: [], wires: [], routes: new Map() } } });
+  const posts = thread.posts;
+  const answers = posts.filter((m) => m.routes);
+  check(
+    posts.length > 1 && !posts[0].routes && posts.every((m) => m.id === 9),
+    `the worker says the job arrived before it starts on it (${posts.length} messages, all for job 9)`,
+  );
+  check(
+    posts.length === panel.wires.length + 2 && answers.length === 1 && posts.at(-1) === answers[0],
+    `then a word for each wire and the answer last (${posts.map((m) => (m.routes ? "answer" : `${m.done}/${m.total}`)).join(" ")})`,
+  );
+  check(answers[0].routes.size === panel.wires.length, `and the answer carries every wire (${answers[0].routes.size} of ${panel.wires.length})`);
+  delete globalThis.self; // the thread it ran on is gone again
+}
+
 // The area the drawing covers. One end of one wire holding a number that isn't
 // a real one used to cost the whole sheet: the area came out Infinity wide, so
 // Fit, both zoom buttons and pan did nothing and the exported SVG named a size
@@ -726,6 +789,42 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   check(kept[1].from.wireUid === "w1" && kept[1].from.x === 170, "with its host still there it stays tied on, at the point it is drawn");
   const unrouted = lib.pinTies([tie], new Map());
   check(unrouted[0].from.x === 1 && unrouted[0].from.y === 2, "and a wire with no route to go by is left exactly as it was");
+}
+
+// What the owner is told when this browser's storage can't be read. Whatever
+// goes wrong there reaches them as a message on screen, and the browser's own
+// words - "The operation is insecure", "Unexpected token < in JSON at position
+// 0" - say nothing about their drawing or what to do about it. A save must also
+// never write over saved work that merely couldn't be read this time.
+{
+  const as = (impl) => Object.defineProperty(globalThis, "localStorage", { value: impl, configurable: true, writable: true });
+  const failed = (fn) => {
+    try {
+      fn();
+      return null;
+    } catch (err) {
+      return err.message;
+    }
+  };
+  const insecure = () => {
+    const e = new Error("The operation is insecure.");
+    e.name = "SecurityError";
+    throw e;
+  };
+  as({ getItem: insecure, setItem: insecure });
+  let msg = failed(() => lib.store.readLibrary());
+  check(
+    !!msg && /Export/.test(msg) && !/insecure/i.test(msg),
+    `storage this browser won't let us read is reported in the app's own words ("${String(msg).slice(0, 48)}...")`,
+  );
+  let wrote = 0;
+  as({ getItem: () => "{ not a library", setItem: () => (wrote += 1) });
+  msg = failed(() => lib.store.saveDiagram(1, "Panel", { devices: [], wires: [] }));
+  check(!!msg && /Export/.test(msg) && !/JSON|token/i.test(msg), `and so is saved data that can't be read ("${String(msg).slice(0, 48)}...")`);
+  check(wrote === 0, "which is refused rather than written over");
+  as({ getItem: () => null, setItem: () => (wrote += 1) });
+  check(lib.store.readLibrary().diagrams.length === 1, "a browser with nothing saved yet reads as one empty diagram");
+  delete globalThis.localStorage;
 }
 
 // The routing hook, run for real. It is the one layer where a single line can
@@ -875,6 +974,74 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
   out = draw(further);
   await waiting;
   check(handed === true && out.ready === true, "and is handed them as soon as they arrive");
+
+  // A drawing small enough to work out on the spot still has to stop what the
+  // worker was doing. Left running it kept a core busy for an answer nobody
+  // would use, and the page went on counting the worker as working - which is
+  // the very thing an export waits on.
+  const little = lib.normalizeDoc({
+    devices: [dev("x", "transformer", 200, 900), dev("z", "zone-controller", 900, 300)],
+    wires: [wire("s1", "x", "r", "z", "r")],
+  });
+  out = draw(panel(2100));
+  const grinding = workers.at(-1);
+  out = draw(little);
+  check(
+    grinding.stopped === true && out.ready === true,
+    "a drawing worked out on the spot stops the worker rather than leaving it grinding on a drawing nobody wants",
+  );
+
+  // A worker can die without a word - killed for memory, or the page put to
+  // sleep by the phone - and it can't be asked whether it is alive, because
+  // while it routes it answers nothing at all. So it reports after every wire,
+  // and silence means the page takes the work back. Left as it was, the page
+  // waited on a worker that was never going to answer: the wires stayed rough
+  // for ever and every export quietly produced nothing, with no message.
+  const clock = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout };
+  const timers = new Map();
+  let ticket = 0;
+  globalThis.setTimeout = (fn, ms) => timers.set((ticket += 1), { fn, ms }) && ticket;
+  globalThis.clearTimeout = (id) => timers.delete(id);
+  const armed = (ms) => [...timers.values()].filter((t) => t.ms === ms).length;
+  try {
+    const dead = panel(2300);
+    out = draw(dead);
+    const job = posted();
+    const lost = workers.at(-1);
+    check(armed(hookLib.FIRST_WORD) === 1 && out.ready === false, "a job sent off to the worker is watched for word that it arrived");
+
+    // It says it has a wire done: still alive, so it is given the longer wait.
+    lost.onmessage({ data: { id: job.id, done: 3, total: 8 } });
+    check(out.ready === false, "a word from the worker is not mistaken for the answer");
+    check(armed(hookLib.FIRST_WORD) === 0 && armed(hookLib.QUIET) === 1, "and the watch is set again, for as long as one wire may take");
+
+    // Then it goes quiet. The page does the work itself rather than wait.
+    [...timers.values()].find((t) => t.ms === hookLib.QUIET).fn();
+    out = draw(dead);
+    const mine = lib.routeAll(job.doc, job.prior);
+    const same = dead.wires.filter((w) => out.routes.get(w.uid)?.d === mine.routes.get(w.uid)?.d).length;
+    check(out.ready === true && lost.stopped === true, "a worker that goes quiet is given up on and the drawing is finished by the page itself");
+    check(
+      same === dead.wires.length,
+      `and the routes that reach the screen are the real ones, not the rough paths (${same} of ${dead.wires.length} wires)`,
+    );
+    check(timers.size === 0, "nothing is left watching a job the page took back");
+
+    // And the same after an answer that does arrive: a watch left running
+    // would fire a minute later and route the whole drawing again for nothing.
+    const settled = panel(2500);
+    out = draw(settled);
+    const late = posted();
+    const answering = workers.at(-1);
+    answering.onmessage({ data: { id: late.id, done: 1, total: 8 } });
+    const mid = timers.size;
+    answer(late);
+    out = draw(settled);
+    check(out.ready === true && mid === 1 && timers.size === 0, "nothing is left watching a job the worker answered either");
+  } finally {
+    globalThis.setTimeout = clock.setTimeout;
+    globalThis.clearTimeout = clock.clearTimeout;
+  }
   hookLib.unmount();
 }
 

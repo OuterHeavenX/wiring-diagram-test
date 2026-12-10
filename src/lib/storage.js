@@ -108,10 +108,27 @@ export function loadLibrary() {
   return { library: lib, warning };
 }
 
+/**
+ * The library as it stands, for a write to build on. It refuses in the app's
+ * own words rather than the browser's: whatever goes wrong here reaches the
+ * owner as a message on screen, and "The operation is insecure" or "Unexpected
+ * token < in JSON at position 0" tells them nothing about their drawing. It
+ * throws rather than starting a fresh list, so a save never writes over saved
+ * work that merely couldn't be read this time.
+ */
 function read() {
-  const raw = localStorage.getItem(LIBRARY_KEY);
+  let raw;
+  try {
+    raw = localStorage.getItem(LIBRARY_KEY);
+  } catch {
+    throw new Error("This browser is blocking storage, so diagrams can't be saved here. Use Export to keep your work.");
+  }
   if (raw == null) return freshLibrary();
-  return cleanLibrary(JSON.parse(raw));
+  try {
+    return cleanLibrary(JSON.parse(raw));
+  } catch {
+    throw new Error("Your saved diagrams couldn't be read, so nothing was written over them. Use Export to keep this one.");
+  }
 }
 
 /** Diagrams, most recently edited first. */

@@ -707,7 +707,7 @@ export function routeWork(doc, prior) {
  * Adding a wire, deleting the last one, or changing one near the end then
  * costs only the wires from the change onwards instead of the whole drawing.
  */
-export function routeAll(doc, prior) {
+export function routeAll(doc, prior, onWire) {
   const usage = createUsage();
   const routes = new Map();
   const bundles = wireBundles(doc.wires);
@@ -728,6 +728,9 @@ export function routeAll(doc, prior) {
       routes.set(w.uid, r);
       addToUsage(usage, r.points, net);
     }
+    // The one way a worker can say it is still alive: its thread is inside this
+    // loop and will not answer anything else until the loop ends.
+    if (onWire) onWire(i + 1, order.length);
   }
   return { routes, usage };
 }

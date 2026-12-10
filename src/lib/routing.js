@@ -11,6 +11,32 @@ import { createUsage, interimRoutes, layoutFrom, layoutKey, routeAll } from "./r
 /** How many routed layouts to keep, so an undo or a device put back is instant. */
 const KEEP_LAYOUTS = 8;
 
+/**
+ * How long the worker may go without a word before the page takes the work
+ * back. A worker can die without saying so - killed for memory, or the page put
+ * to sleep by the phone - and it cannot be asked whether it is alive, because
+ * while it routes it answers nothing. So it reports after every wire, and this
+ * is the longest a single wire may take before we presume it is gone.
+ */
+export const QUIET = 60000;
+/** And this is how long it has to say the job arrived at all. */
+export const FIRST_WORD = 4000;
+
+/** Stops the worker and the watch kept on it, leaving whose answer is wanted alone. */
+function dropWorker(j) {
+  clearTimeout(j.timer);
+  j.timer = null;
+  j.worker?.terminate();
+  j.worker = null;
+}
+
+/** Stops work in flight and makes its answer unwanted, late or not. */
+function stopWork(j) {
+  j.id++;
+  j.busy = false;
+  dropWorker(j);
+}
+
 /** Starts a worker from the bundled code; null if the browser won't allow it. */
 function startWorker() {
   try {
@@ -34,7 +60,7 @@ export function useWireRoutes(doc, paused) {
   // drawing being edited is deliberately not kept here, so there is nothing to
   // pair the old routes with by mistake.
   const [routed, setRouted] = useState(() => ({ key: null, routes: new Map(), usage: createUsage(), prior: null }));
-  const job = useRef({ worker: null, busy: false, id: 0, waiters: [] });
+  const job = useRef({ worker: null, busy: false, id: 0, waiters: [], timer: null });
   // Layouts already worked out, oldest first. Undo, redo and putting a device
   // back where it was all return to a layout we have routed before.
   const done = useRef(new Map());
@@ -54,28 +80,23 @@ export function useWireRoutes(doc, paused) {
       // device went back where it was). Anything still in flight is for a
       // layout we no longer want: drop it, or its late answer would replace
       // these good routes and nothing would ever ask for them again.
-      if (j.busy) {
-        j.id++;
-        j.busy = false;
-        j.worker?.terminate();
-        j.worker = null;
-      }
+      if (j.busy) stopWork(j);
       return;
     }
     // Been here before? An undo, a redo, or a device put back where it was.
     // The answer is the same as last time, so don't work it out again.
     const already = done.current.get(key);
     if (already) {
-      if (j.busy) {
-        j.id++;
-        j.busy = false;
-        j.worker?.terminate();
-        j.worker = null;
-      }
+      if (j.busy) stopWork(j);
       remember(key, already);
       setRouted({ key, ...already });
       return;
     }
+    // Whatever is in flight is for a drawing we have moved on from. Stop it
+    // before this job takes its number, including when this one is small
+    // enough to work out here: left alone, the worker kept a core busy for an
+    // answer nobody would use, and the page went on counting it as working.
+    if (j.busy) stopWork(j);
     const id = ++j.id;
     const source = doc;
     // What we have on screen, as a starting point: wires whose turn comes
@@ -85,6 +106,8 @@ export function useWireRoutes(doc, paused) {
     const finish = (routes, usage) => {
       if (id !== j.id) return; // a newer request replaced this one
       j.busy = false;
+      clearTimeout(j.timer);
+      j.timer = null;
       const next = { routes, usage, prior: layoutFrom(source, routes) };
       remember(key, next);
       setRouted({ key, ...next });
@@ -96,10 +119,6 @@ export function useWireRoutes(doc, paused) {
       finish(r.routes, r.usage);
       return;
     }
-    if (j.busy && j.worker) {
-      j.worker.terminate(); // drop stale work instead of queueing it
-      j.worker = null;
-    }
     j.worker ??= startWorker();
     if (!j.worker) {
       const r = routeAll(doc, prior);
@@ -107,20 +126,35 @@ export function useWireRoutes(doc, paused) {
       return;
     }
     j.busy = true;
-    j.worker.onmessage = (e) => e.data.id === id && finish(e.data.routes, e.data.usage);
-    j.worker.onerror = () => {
+    // Gone quiet: take the work back and do it here. The drawing that gives is
+    // right, where the rough paths on screen are not, and a wait with nothing
+    // on screen to explain it - an export that never arrives, a drawing that
+    // never settles - is worse than the pause this costs.
+    const rescue = () => {
+      dropWorker(j);
       const r = routeAll(source, prior);
       finish(r.routes, r.usage);
     };
+    const watch = (ms) => {
+      clearTimeout(j.timer);
+      j.timer = setTimeout(rescue, ms);
+    };
+    j.worker.onmessage = (e) => {
+      if (e.data.id !== id) return;
+      if (e.data.routes) finish(e.data.routes, e.data.usage);
+      else watch(QUIET); // still going: it has just finished a wire
+    };
+    j.worker.onerror = rescue;
+    j.worker.onmessageerror = rescue;
     j.worker.postMessage({ id, doc, prior });
+    watch(FIRST_WORD);
   }, [key, paused, routed.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Going away: stop the worker and let go of anyone still waiting.
   useEffect(
     () => () => {
       const j = job.current;
-      j.worker?.terminate();
-      j.worker = null;
+      dropWorker(j);
       j.waiters.splice(0).forEach((fn) => fn());
     },
     [],
