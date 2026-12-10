@@ -1255,6 +1255,15 @@ check(lib.parseDiagramFile(JSON.stringify({ devices: [], wires: [] }), "x").leng
     all.map(ends).join(" ") === "zc.d->tc.d tc.d->pl.d-upper zc.r->tc.r tc.r->pl.r-upper zc.c->tc.c tc.c->pl.c-upper",
     `each line runs between its own terminals: ${all.map(ends).join(" ")}`,
   );
+  // With D already run, asking for all three adds only what is missing.
+  const dOnly = { ...three, wires: lib.busWires(three, ["d"]) };
+  const rest = lib.busWires(dOnly, ["d", "r", "c"]);
+  check(
+    rest.length === 4 && rest.every((w) => w.from.terminalId[0] !== "d"),
+    `D already run, R and C fill in around it: ${rest.map(ends).join(" ")}`,
+  );
+  check(lib.busWires({ ...dOnly, wires: [...dOnly.wires, ...rest] }, ["d", "r", "c"]).length === 0, "and then all three are done");
+
   const byLine = new Map(lib.BUS_LINES.map((l) => [l.id, l.color]));
   check(
     all.every((w) => w.color === byLine.get(w.from.terminalId.split("-")[0])),

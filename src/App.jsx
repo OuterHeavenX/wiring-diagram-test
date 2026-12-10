@@ -67,6 +67,9 @@ export default function App() {
   const [pointer, setPointer] = useState(null); // world point while wiring
   const [wireStyle, setWireStyle] = useState({ color: "#d92b2b", style: "solid", route: "elbow" });
   const [snap, setSnap] = useState(true);
+  // Whether the bus command brings R and C along with D. Off to start with:
+  // the D bus on its own is the usual job.
+  const [busRC, setBusRC] = useState(false);
   const [grid, setGrid] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(true);
   const [menu, setMenu] = useState("none"); // "none" | "menu" | "open"
@@ -789,14 +792,15 @@ export default function App() {
 
   // Wiring the Pelican bus. Nothing is drawn until this is tapped, and what it
   // adds is one undo step of ordinary wires: movable, recolorable, deletable.
+  const busName = busRC ? "R, C and D" : "D";
   const wireUpBus = () => {
     setMenu("none");
-    const added = busWires(doc, ["d"]);
+    const added = busWires(doc, busRC ? ["d", "r", "c"] : ["d"]);
     if (added.length) {
       commit({ ...doc, wires: [...doc.wires, ...added] });
       setNotice({
         kind: "info",
-        text: `Wired up the D bus — ${added.length} ${added.length === 1 ? "wire" : "wires"}. Undo takes it all back.`,
+        text: `Wired up the ${busName} bus — ${added.length} ${added.length === 1 ? "wire" : "wires"}. Undo takes it all back.`,
       });
       return;
     }
@@ -804,8 +808,8 @@ export default function App() {
       kind: "info",
       text:
         busStops(doc, "d").length < 2 ?
-          "The D bus needs two or more Pelican devices on the drawing."
-        : "Every Pelican D terminal is already wired together.",
+          `The ${busName} bus needs two or more Pelican devices on the drawing.`
+        : `The ${busName} bus is already wired up.`,
     });
   };
 
@@ -973,7 +977,8 @@ export default function App() {
                 <MenuItem label="Export diagram file" onClick={exportDiagram} />
                 <MenuItem label="Back up all diagrams" onClick={backupAll} />
                 <MenuItem label="Import diagram file…" onClick={() => fileInputRef.current?.click()} />
-                <MenuItem label="Wire up the D bus" onClick={wireUpBus} />
+                <MenuItem label={`Wire up the ${busName} bus`} onClick={wireUpBus} />
+                <MenuItem label={busRC ? "Bus wires: R, C and D" : "Bus wires: D only"} onClick={() => setBusRC(!busRC)} />
                 <MenuItem label={snap ? "Snap to grid: On" : "Snap to grid: Off"} onClick={() => setSnap(!snap)} />
                 <MenuItem label={grid ? "Grid: On" : "Grid: Off"} onClick={() => setGrid(!grid)} />
                 <MenuItem
