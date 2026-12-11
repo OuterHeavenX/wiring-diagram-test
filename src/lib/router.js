@@ -534,21 +534,20 @@ function gridRoute(start, goal, boxes, usage, net) {
       flags = 1;
       const px = X[ix];
       const py = Y[iy];
-      // Only a wire running exactly along this grid line is crossed at this
-      // point: a wire a hair off it is between two lines, which is where
-      // crowdingCost already charges. Asking for a little more than that and
-      // then insisting on the line keeps the two charges off each other's
-      // ground, so no crossing is paid for twice. The handful of wires that
-      // land inside half a pixel of a line, too near for crowdingCost's own
-      // half-pixel margin, go on costing nothing, as they did before.
+      // A wire within half a pixel of this grid line counts as running along
+      // it. That half pixel is exactly the band crowdingCost leaves out: it
+      // charges only what lies more than half a pixel inside a step, between
+      // two lines. So the two charges meet without overlapping, and no
+      // crossing is either paid for twice or -- as it was when this asked for
+      // the line to the thousandth of a pixel -- missed by both.
       const n = segIndex.near(px - 0.5, py - 0.5, px + 0.5, py + 0.5);
       for (let h = 0; h < n; h++) {
         const s = segIndex.segs[segIndex.hits[h]];
         if (Math.abs(s.p.x - s.q.x) < 0.001) {
-          if (Math.abs(s.p.x - px) > 0.001) continue;
+          if (Math.abs(s.p.x - px) >= 0.5) continue;
           if (py > Math.min(s.p.y, s.q.y) + 0.5 && py < Math.max(s.p.y, s.q.y) - 0.5) flags |= 2;
         } else if (Math.abs(s.p.y - s.q.y) < 0.001) {
-          if (Math.abs(s.p.y - py) > 0.001) continue;
+          if (Math.abs(s.p.y - py) >= 0.5) continue;
           if (px > Math.min(s.p.x, s.q.x) + 0.5 && px < Math.max(s.p.x, s.q.x) - 0.5) flags |= 4;
         }
       }
