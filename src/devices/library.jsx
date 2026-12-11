@@ -16,10 +16,14 @@
 //   draw()            returns the SVG drawing
 
 import { INK, LINE, SOLID, THIN, Txt, term } from "./shapes.jsx";
+import { reliatelVav } from "./reliatel/vav.jsx";
+import { reliatelRtom } from "./reliatel/rtom.jsx";
+import { reliatelRtrm } from "./reliatel/rtrm.jsx";
 
 export const CATEGORIES = [
   "All",
   "Pelican",
+  "ReliaTel Boards",
   "Air & Duct",
   "Electrical",
   "Controls",
@@ -1104,6 +1108,9 @@ export const DEVICES = [
       );
     },
   },
+  reliatelVav,
+  reliatelRtom,
+  reliatelRtrm,
   {
     type: "static-pressure",
     name: "Static Pressure (SPS)",
