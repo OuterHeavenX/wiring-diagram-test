@@ -59,7 +59,7 @@ const R_SHELL_W = 40;
 const R_PIN_CX = 663;
 
 const RIGHT_CONNS = [
-  { id: "rc1", nm: "Right connector 1", y: 81, h: 79, n: 4, p0: 92, pitch: 19.4 },
+  { id: "rc1", nm: "Right connector 1", y: 81, h: 79, n: 4, p0: 92, pitch: 19.4, one: true },
   { id: "rc2", nm: "Right connector 2", y: 179, h: 99, n: 5, p0: 190, pitch: 19.5 },
   { id: "rc3", nm: "Right connector 3", y: 290, h: 275, n: 14, p0: 300, pitch: 19.54 },
   { id: "rc4", nm: "Right connector 4", y: 576, h: 41, n: 2, p0: 587, pitch: 19.8 },
@@ -201,9 +201,6 @@ const device = {
           {Array.from({ length: c.n }, (_, i) => (
             <PinSquare key={`${c.id}p${i}`} x={topPinX(c, i)} y={TOP_PIN_CY} />
           ))}
-          <Txt x={c.x - 7} y={TOP_PIN_CY + 3.5} size={9}>
-            1
-          </Txt>
         </g>
       ))}
 
@@ -214,9 +211,11 @@ const device = {
           {Array.from({ length: c.n }, (_, i) => (
             <PinSquare key={`${c.id}p${i}`} x={R_PIN_CX} y={rightPinY(c, i)} />
           ))}
-          <Txt x={691} y={c.y + 14} size={9}>
-            1
-          </Txt>
+          {c.one ? (
+            <Txt x={691} y={c.y + 14} size={9}>
+              1
+            </Txt>
+          ) : null}
         </g>
       ))}
 
@@ -225,7 +224,7 @@ const device = {
       <rect {...SOLID} x={404} y={STRIP_TOP} width={234} height={STRIP_H} />
       {NUMBERED.map(([id, label], i) => (
         <g key={id}>
-          <Txt x={numX(i)} y={STRIP_LABEL_Y} size={9}>
+          <Txt x={numX(i)} y={STRIP_LABEL_Y} size={11}>
             {label}
           </Txt>
           <Screw x={numX(i)} />
@@ -233,7 +232,7 @@ const device = {
       ))}
       {NAMED.map(([id, label], i) => (
         <g key={id}>
-          <Txt x={namedX(i)} y={STRIP_LABEL_Y} size={9}>
+          <Txt x={namedX(i)} y={STRIP_LABEL_Y} size={10}>
             {label}
           </Txt>
           <Screw x={namedX(i)} />
