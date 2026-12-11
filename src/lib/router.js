@@ -33,7 +33,19 @@ import {
 
 /** Preferred spacing between parallel wires. */
 const LANE = 16;
+/**
+ * Closest two lines of the search grid may be. Anything finer is a step no
+ * printed drawing can show, so the two lines are treated as one.
+ */
+const MIN_GRID_GAP = 1;
 const BEND_COST = 16;
+/**
+ * What one crossing costs. Charged where a wire runs straight through a point
+ * another connection's wire runs straight through the other way: see
+ * `nodeCrossing` below for the crossings that land on a grid line, and
+ * `crowdingCost` for the ones that land between two of them.
+ */
+const CROSS_COST = 160;
 
 /** Record of wire segments already placed, so later wires can avoid them. */
 export function createUsage() {
@@ -297,10 +309,13 @@ function crowdingCost(index, a, b, net) {
       const sAt = horiz ? s.p.x : s.p.y;
       const sLo = horiz ? Math.min(s.p.y, s.q.y) : Math.min(s.p.x, s.q.x);
       const sHi = horiz ? Math.max(s.p.y, s.q.y) : Math.max(s.p.x, s.q.x);
-      if (sAt > lo + 0.5 && sAt < hi - 0.5 && at > sLo + 0.5 && at < sHi - 0.5) cost += 160;
+      // Strictly inside this step, so it is not on a grid line: those are
+      // charged by nodeCrossing in gridRoute, which can tell a wire carrying
+      // on through a point from one turning at it.
+      if (sAt > lo + 0.5 && sAt < hi - 0.5 && at > sLo + 0.5 && at < sHi - 0.5) cost += CROSS_COST;
     } else {
       const side = (o, d, p) => (d.x - o.x) * (p.y - o.y) - (d.y - o.y) * (p.x - o.x);
-      if (side(a, b, s.p) * side(a, b, s.q) < -0.01 && side(s.p, s.q, a) * side(s.p, s.q, b) < -0.01) cost += 160;
+      if (side(a, b, s.p) * side(a, b, s.q) < -0.01 && side(s.p, s.q, a) * side(s.p, s.q, b) < -0.01) cost += CROSS_COST;
     }
   }
   return cost;
@@ -400,16 +415,35 @@ function gridRoute(start, goal, boxes, usage, net) {
     if (Math.abs(s.p.y - s.q.y) < 0.001) for (const k of [1, 2, 3]) ys.add(s.p.y - LANE * k).add(s.p.y + LANE * k);
     else if (Math.abs(s.p.x - s.q.x) < 0.001) for (const k of [1, 2, 3]) xs.add(s.p.x - LANE * k).add(s.p.x + LANE * k);
   }
-  // Sort, and add midlines in big gaps (unless the grid is already dense).
-  const lines = (set) => {
+  // Sort, drop lines too close together to tell apart, and add midlines in big
+  // gaps (unless the grid is already dense). `ends` are the wire's own two
+  // ends, which have to stay whatever else goes: the search looks them up by
+  // value below and gives up if either has no line of its own.
+  const lines = (set, ends) => {
     const sorted = [...set].sort((a, b) => a - b);
-    if (sorted.length > 70) return sorted;
-    const out = [...sorted];
-    for (let i = 1; i < sorted.length; i++) if (sorted[i] - sorted[i - 1] > 64) out.push((sorted[i - 1] + sorted[i]) / 2);
+    // Two lines less than a pixel apart are the same line on paper, and
+    // keeping both lets a wire sidestep another wire by a distance nobody can
+    // see -- which it will do, to dodge the price of crossing it. One of the
+    // pair goes; an end of the wire is the one that stays.
+    const kept = [];
+    for (const v of sorted) {
+      const last = kept.length > 0 ? kept[kept.length - 1] : -Infinity;
+      // Written the long way round so that a coordinate that isn't a number -
+      // which a corrupt saved file can carry - is kept, as it was before: it
+      // compares false against everything, this one included.
+      const crowded = v - last < MIN_GRID_GAP;
+      if (!crowded) kept.push(v);
+      else if (!ends.includes(last)) {
+        if (ends.includes(v)) kept[kept.length - 1] = v;
+      } else if (ends.includes(v)) kept.push(v);
+    }
+    if (kept.length > 70) return kept;
+    const out = [...kept];
+    for (let i = 1; i < kept.length; i++) if (kept[i] - kept[i - 1] > 64) out.push((kept[i - 1] + kept[i]) / 2);
     return out.sort((a, b) => a - b);
   };
-  const X = lines(xs);
-  const Y = lines(ys);
+  const X = lines(xs, [start.x, goal.x]);
+  const Y = lines(ys, [start.y, goal.y]);
   const W = X.length;
   const H = Y.length;
   const sx = X.indexOf(start.x);
@@ -480,6 +514,48 @@ function gridRoute(start, goal, boxes, usage, net) {
     state[slot] = 1;
     return slot;
   };
+  // Does this grid point sit in the middle of another connection's wire,
+  // crossways to the way we would be travelling? A wire that carries straight
+  // on through such a point crosses that wire; a wire that turns there only
+  // touches it, which reads fine on paper and costs nothing.
+  //
+  // This cannot live in workOutStep: that answers per step, and the same step
+  // is walked from both ends and from every arrival direction, so it cannot
+  // tell carrying on from turning. Hence a cache of its own, a byte per grid
+  // point: 0 not worked out yet, else bit 1 set, plus bit 2 for a wire running
+  // up and down through here and bit 4 for one running across. Both answers
+  // come out of the same question, so they are worked out together and a point
+  // is only ever looked at once.
+  const crossFlags = new Uint8Array(W * H);
+  const nodeCrossing = (ix, iy, ndir) => {
+    const k = iy * W + ix;
+    let flags = crossFlags[k];
+    if (flags === 0) {
+      flags = 1;
+      const px = X[ix];
+      const py = Y[iy];
+      // Only a wire running exactly along this grid line is crossed at this
+      // point: a wire a hair off it is between two lines, which is where
+      // crowdingCost already charges. Asking for a little more than that and
+      // then insisting on the line keeps the two charges off each other's
+      // ground, so no crossing is paid for twice. The handful of wires that
+      // land inside half a pixel of a line, too near for crowdingCost's own
+      // half-pixel margin, go on costing nothing, as they did before.
+      const n = segIndex.near(px - 0.5, py - 0.5, px + 0.5, py + 0.5);
+      for (let h = 0; h < n; h++) {
+        const s = segIndex.segs[segIndex.hits[h]];
+        if (Math.abs(s.p.x - s.q.x) < 0.001) {
+          if (Math.abs(s.p.x - px) > 0.001) continue;
+          if (py > Math.min(s.p.y, s.q.y) + 0.5 && py < Math.max(s.p.y, s.q.y) - 0.5) flags |= 2;
+        } else if (Math.abs(s.p.y - s.q.y) < 0.001) {
+          if (Math.abs(s.p.y - py) > 0.001) continue;
+          if (px > Math.min(s.p.x, s.q.x) + 0.5 && px < Math.max(s.p.x, s.q.x) - 0.5) flags |= 4;
+        }
+      }
+      crossFlags[k] = flags;
+    }
+    return (flags & (ndir === 1 ? 2 : 4)) !== 0;
+  };
   const heap = createHeap();
   const startId = id(sx, sy, 0);
   dist[startId] = 0;
@@ -508,11 +584,18 @@ function gridRoute(start, goal, boxes, usage, net) {
       if (stepState[which][slot] === 2) continue; // a device is in the way
       const step = ndir === 1 ? Math.abs(X[nx] - X[ix]) : Math.abs(Y[ny] - Y[iy]);
       const bend = dir !== 0 && dir !== ndir ? BEND_COST : 0;
+      // Carrying on the same way through this point, rather than turning at it
+      // or setting off from it, is what makes a crossing here a crossing.
+      // Charged on the point we are leaving, so each one is paid for once: the
+      // point we arrive at is charged by the step that leaves it, and the two
+      // ends of the whole wire are never travelled through at all.
+      const cross = dir === ndir && nodeCrossing(ix, iy, ndir) ? CROSS_COST : 0;
       // Added in this order on purpose: it matches what the search used to do.
       let cost = dist[cur] + step;
       cost += bend;
       cost += stepParts[which][slot * 2];
       cost += stepParts[which][slot * 2 + 1];
+      cost += cross;
       const next = id(nx, ny, ndir);
       if (cost < dist[next]) {
         dist[next] = cost;
